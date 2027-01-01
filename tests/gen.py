@@ -181,4 +181,46 @@ def few_icons():
         expected.append([cx, cy, s])
     save(img, "few_icons", expected)
 
-iphone_dark(); iphone_light_widget(); android5(); no_icons(); few_icons()
+
+# 6) iOSダークモード風・黒壁紙・暗い灰色地アイコン・ドック
+def ios_dark():
+    W, H = 1125, 2436
+    img = Image.new("RGB", (W, H), (0, 0, 0))
+    d = ImageDraw.Draw(img)
+    glyph_cols = [(255,255,255),(255,140,0),(60,220,120),(120,200,255),
+                  (255,90,120),(255,210,60),(180,140,255),(80,230,230)]
+    s, px, py = 196, 281, 310
+    x0, y0 = 146, 360
+    expected, idx = [], 0
+    for r in range(6):
+        for c in range(4):
+            cx, cy = x0 + c*px, y0 + r*py
+            if idx % 4 == 3:
+                bg = [(40,200,90),(240,240,245),(230,60,60),(250,190,40)][(idx//4) % 4]
+            else:
+                bg = (26, 26, 30)
+            d.rounded_rectangle([cx-s/2, cy-s/2, cx+s/2, cy+s/2], radius=s*0.24, fill=bg)
+            col = glyph_cols[idx % len(glyph_cols)]
+            if sum(bg) > 560: col = (50, 50, 70)
+            rr = s * 0.26
+            if idx % 3 == 0:
+                d.ellipse([cx-rr, cy-rr, cx+rr, cy+rr], fill=col)
+            elif idx % 3 == 1:
+                d.polygon([(cx, cy-rr*1.2), (cx+rr*1.1, cy+rr), (cx-rr*1.1, cy+rr)], fill=col)
+            else:
+                d.text((cx, cy), chr(65 + idx % 26), font=font(int(s*0.55)), fill=col, anchor="mm")
+            if idx == 10:
+                br = 32; bx, by = cx + s/2 - 6, cy - s/2 + 6
+                d.ellipse([bx-br, by-br, bx+br, by+br], fill=(255,40,55))
+                d.text((bx, by), "1", font=font(40), fill=(255,255,255), anchor="mm")
+            d.text((cx, cy + s/2 + 16), f"App{idx+1}", font=font(36), fill=(255,255,255), anchor="ma")
+            expected.append([cx, cy, s]); idx += 1
+    d.rounded_rectangle([26, 2096, W-26, 2380], radius=64, fill=(38,38,44))
+    for c in range(4):
+        cx, cy = x0 + c*px, 2238
+        d.rounded_rectangle([cx-s/2, cy-s/2, cx+s/2, cy+s/2], radius=s*0.24, fill=(26,26,30))
+        d.ellipse([cx-50, cy-50, cx+50, cy+50], fill=glyph_cols[c])
+        expected.append([cx, cy, s])
+    save(img, "ios_dark", expected)
+
+iphone_dark(); iphone_light_widget(); android5(); no_icons(); few_icons(); ios_dark()

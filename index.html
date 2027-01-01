@@ -142,6 +142,9 @@ h1{font-size:clamp(28px,7vw,46px);line-height:1.15;margin:8px 0 8px;text-shadow:
 @keyframes champpop{from{transform:scale(.4);opacity:0}}
 .champ h2{font-size:clamp(26px,7vw,40px);margin:14px 0 6px;color:#ffe9a8}
 .champ .path{color:var(--muted);line-height:1.8;font-size:14px}
+.projectile{position:absolute;top:78px;font-size:42px;z-index:6;pointer-events:none;transition:transform .34s ease-in;filter:drop-shadow(0 6px 14px rgba(0,0,0,.55))}
+.shake{animation:shake .42s ease}
+@keyframes shake{20%{transform:translateX(-6px)}45%{transform:translateX(6px)}70%{transform:translateX(-3px)}}
 .confetti{position:absolute;top:-14px;width:9px;height:15px;border-radius:2px;animation:fall linear forwards;pointer-events:none}
 @keyframes fall{to{transform:translateY(560px) rotate(720deg);opacity:.15}}
 footer{text-align:center;color:#7f88b5;font-size:12px;line-height:1.7;margin-top:24px}
@@ -191,6 +194,11 @@ footer{text-align:center;color:#7f88b5;font-size:12px;line-height:1.7;margin-top
     </div>
     <p class="muted" style="text-align:center">枠をタップすると参加／除外を切り替えられるよ。黄色い枠は自信が低めの候補だよ。</p>
     <div id="confirmMsg"></div>
+    <div class="btnrow" style="justify-content:center;align-items:center">
+      <label style="font-weight:800">🔮 優勝予想
+        <select id="predictSelect" style="font:inherit;font-weight:700;border-radius:999px;padding:11px 14px;border:1px solid var(--line);background:#232a5e;color:var(--text);max-width:62vw"></select>
+      </label>
+    </div>
     <div class="btnrow" style="justify-content:center">
       <button class="btn" id="addModeBtn" type="button">枠を追加する</button>
       <button class="btn" id="reselectBtn" type="button">別の画像を選ぶ</button>
@@ -232,6 +240,6 @@ footer{text-align:center;color:#7f88b5;font-size:12px;line-height:1.7;margin-top
     ウィジェットや写真の壁紙が多い画面では、枠の確認で除外・追加して調整してね。
   </footer>
 </div>
-<script src="app.js?v=1"></script>
+<script src="app.js?v=2"></script>
 </body>
 </html>

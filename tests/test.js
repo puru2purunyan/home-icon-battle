@@ -10,7 +10,7 @@ function check(name, cond, detail) {
 }
 
 /* --- 検出テスト --- */
-for (const name of ['iphone_dark', 'iphone_light_widget', 'android5', 'no_icons', 'few_icons']) {
+for (const name of ['iphone_dark', 'iphone_light_widget', 'android5', 'no_icons', 'few_icons', 'ios_dark']) {
   const meta = JSON.parse(fs.readFileSync(path.join(__dirname, name + '.json'), 'utf8'));
   const data = new Uint8ClampedArray(fs.readFileSync(path.join(__dirname, name + '.rgba')));
   const t0 = Date.now();

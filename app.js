@@ -211,8 +211,15 @@ function statsFromFeatures(f, signature, dateStr) {
 
   const element = elementFromFeatures(f);
   const skill = ELEMENTS[element].skills[Math.floor(rng() * 2) % 2];
+  const lucky = element === luckElement(dateStr);
+  if (lucky) { hp += 10; atk += 2; }
   const power = Math.round(hp * 0.55 + atk * 3.2 + def * 4.2 + spd * 1.1 + crit * 60);
-  return { hp, atk, def, spd, crit, element, skill, power };
+  return { hp, atk, def, spd, crit, element, skill, power, lucky };
+}
+
+const LUCK_ELEMENTS = ['fire', 'water', 'thunder', 'nature', 'ice', 'light', 'dark', 'sakura', 'gold', 'violet'];
+function luckElement(dateStr) {
+  return LUCK_ELEMENTS[hashString('luck|' + dateStr) % LUCK_ELEMENTS.length];
 }
 
 function makeFighter(base, dateStr) {
@@ -246,7 +253,8 @@ class MatchEngine {
   }
   damageCalc(atkSide, defSide, mult, ignoreDef, critBonus) {
     const a = atkSide.f, d = defSide.f;
-    const atkVal = a.atk * (atkSide.atkDown > 0 ? 0.72 : 1);
+    const desperate = atkSide.hp < a.maxHp * 0.32;
+    const atkVal = a.atk * (atkSide.atkDown > 0 ? 0.72 : 1) * (desperate ? 1.18 : 1);
     const defVal = ignoreDef ? 0 : d.def + (defSide.defUp > 0 ? 6 : 0);
     const crit = this.rng() < a.crit + (critBonus || 0);
     let dmg = atkVal * mult * (0.78 + this.rng() * 0.44) * 100 / (100 + defVal * 6.5);
@@ -260,7 +268,7 @@ class MatchEngine {
       defSide.shield -= absorbed; rest -= absorbed;
     }
     defSide.hp -= rest;
-    defSide.gauge = clamp(defSide.gauge + 16, 0, 100);
+    defSide.gauge = clamp(defSide.gauge + (defSide.hp < defSide.f.maxHp * 0.32 ? 30 : 16), 0, 100);
     return rest;
   }
   /* 1ターン進めてイベントを返す。終わっていたら null。 */
@@ -293,6 +301,7 @@ class MatchEngine {
         return ev;
       }
     }
+    if (A.hp < A.f.maxHp * 0.32) ev.notes.push('底力');
     const useSkill = A.gauge >= 100;
     if (useSkill) {
       A.gauge = 0;
@@ -476,21 +485,25 @@ function rectMean(E, xa, ya, xb, yb) {
 }
 
 /* 枠1つ分の「アイコンらしさ」0..1 */
-function borderScoreOf(E, x, y, s) {
+function borderScoreOf(E, x, y, s, lrOnly) {
   const t = Math.max(2, s * 0.055);
-  const sides = [
+  // ドックは背景の上下の縁に引っ張られるので、左右の縁だけで見る
+  const sides = (lrOnly ? [
+    rectMean(E, x - t / 2, y + s * 0.2, x + t / 2, y + s * 0.8),
+    rectMean(E, x + s - t / 2, y + s * 0.2, x + s + t / 2, y + s * 0.8),
+  ] : [
     rectMean(E, x + s * 0.2, y - t / 2, x + s * 0.8, y + t / 2),
     rectMean(E, x + s * 0.2, y + s - t / 2, x + s * 0.8, y + s + t / 2),
     rectMean(E, x - t / 2, y + s * 0.2, x + t / 2, y + s * 0.8),
     rectMean(E, x + s - t / 2, y + s * 0.2, x + s + t / 2, y + s * 0.8),
-  ].map(v => clamp(v / 38, 0, 1));
-  const mean = sides.reduce((a, b) => a + b, 0) / 4;
+  ]).map(v => clamp(v / 20, 0, 1));
+  const mean = sides.reduce((a, b) => a + b, 0) / sides.length;
   const min = Math.min.apply(null, sides);
   // ウィジェットの一部や空き行は2辺だけ強いので、弱い辺がある枠を割り引く
-  return mean * (0.55 + 0.45 * Math.sqrt(mean > 0 ? min / mean : 0));
+  return mean * (0.42 + 0.58 * Math.sqrt(mean > 0 ? min / mean : 0));
 }
 function cellScore(E, x, y, s, isDock) {
-  const borderScore = borderScoreOf(E, x, y, s);
+  const borderScore = borderScoreOf(E, x, y, s, isDock);
   const inner = rectMean(E, x + s * 0.15, y + s * 0.15, x + s * 0.85, y + s * 0.85);
   const innerScore = clamp(inner / 17, 0, 1);
   if (isDock) return 0.84 * borderScore + 0.16 * innerScore;
@@ -515,7 +528,7 @@ function gridCells(E, p) {
 }
 function gridValue(cells) {
   let v = 0;
-  cells.forEach(c => { v += Math.pow(Math.max(0, c.score - 0.36), 1.15); });
+  cells.forEach(c => { v += Math.pow(Math.max(0, c.score - 0.32), 1.15); });
   return v - cells.length * 0.012;
 }
 
@@ -525,17 +538,18 @@ function searchGrid(E) {
   const consider = p => {
     const cells = gridCells(E, p);
     if (cells.length < p.cols * 2) return;
-    const v = gridValue(cells);
+    const ratioPenalty = 1 - 0.35 * Math.min(1, Math.abs(p.s / p.px - 0.69) / 0.22);
+    const v = gridValue(cells) * ratioPenalty;
     if (!best || v > best.value) best = { params: Object.assign({}, p), value: v, cells };
   };
   [4, 5].forEach(cols => {
     const sBase = W * (cols === 4 ? 0.16 : 0.135);
-    for (let s = sBase * 0.84; s <= sBase * 1.18; s += W * 0.008) {
-      for (let px = W / cols * 0.96; px <= W / cols * 1.02; px += W * 0.008) {
-        for (let off = -W * 0.02; off <= W * 0.02; off += W * 0.01) {
+    for (let s = sBase * 0.84; s <= sBase * 1.18; s += W * 0.01) {
+      for (let px = W / cols * 0.96; px <= W / cols * 1.02; px += W * 0.01) {
+        for (let off = -W * 0.02; off <= W * 0.02; off += W * 0.014) {
           const cx0 = (W - (cols - 1) * px) / 2 + off;
-          for (let py = px * 1.1; py <= px * 1.52; py += W * 0.02) {
-            for (let cy0 = H * 0.075; cy0 <= H * 0.235; cy0 += Math.max(4, H * 0.0075)) {
+          for (let py = px * 1.08; py <= px * 1.52; py += W * 0.025) {
+            for (let cy0 = H * 0.075; cy0 <= H * 0.235; cy0 += Math.max(6, H * 0.014)) {
               consider({ cols, s, px, cx0, py, cy0 });
             }
           }
@@ -543,26 +557,58 @@ function searchGrid(E) {
       }
     }
   });
-  // 粗い探索の周りを2回細かく探す
-  let stepS = W * 0.008, stepPx = W * 0.008, stepOff = W * 0.01, stepPy = W * 0.02, stepCy = Math.max(4, H * 0.0075);
-  for (let round = 0; round < 2 && best; round++) {
-    const b = best.params;
-    const cxBase = (W - (b.cols - 1) * b.px) / 2;
-    const offBase = b.cx0 - cxBase;
-    stepS /= 3; stepPx /= 3; stepOff /= 3; stepPy /= 3; stepCy /= 3;
-    for (let ds = -3; ds <= 3; ds++) for (let dpx = -3; dpx <= 3; dpx++)
-      for (let doff = -3; doff <= 3; doff++) for (let dpy = -3; dpy <= 3; dpy++)
-        for (let dcy = -3; dcy <= 3; dcy++) {
-          const px = b.px + dpx * stepPx;
+  const refine = () => {
+    if (!best) return;
+    const steps = { s: W * 0.008, px: W * 0.008, off: W * 0.01, py: W * 0.02, cy0: Math.max(4, H * 0.0075) };
+    for (let round = 0; round < 3; round++) {
+      Object.keys(steps).forEach(k => { steps[k] /= 2.2; });
+      for (let iter = 0; iter < 3; iter++) {
+        Object.keys(steps).forEach(key => {
+          const b = best.params;
+          const base = {
+            cols: b.cols, s: b.s, px: b.px, py: b.py, cy0: b.cy0,
+            off: b.cx0 - (W - (b.cols - 1) * b.px) / 2,
+          };
+          for (let d = -3; d <= 3; d++) {
+            if (!d) continue;
+            const q = Object.assign({}, base);
+            q[key] += d * steps[key];
+            consider({
+              cols: q.cols, s: q.s, px: q.px, py: q.py, cy0: q.cy0,
+              cx0: (W - (q.cols - 1) * q.px) / 2 + q.off,
+            });
+          }
+        });
+      }
+    }
+  };
+  refine();
+  // 開始位置の位相をずらした候補も見る（暗いアイコンでは本物の枠の山が細く、
+  // 粗い刻みで外すとラベル側の山に捕まることがある。縦と横を分けて1px刻みで見る）
+  if (best) {
+    const phaseScanY = () => {
+      const b = best.params;
+      for (let ds = -9; ds <= 9; ds += 1.5)
+        for (let dpy = -6; dpy <= 6; dpy += 1.5)
+          for (let dcy = -b.py / 2; dcy <= b.py / 2; dcy += 1) {
+            consider({
+              cols: b.cols, s: b.s + ds, px: b.px, cx0: b.cx0,
+              py: b.py + dpy, cy0: b.cy0 + dcy,
+            });
+          }
+    };
+    const phaseScanX = () => {
+      const b = best.params;
+      for (let ds = -6; ds <= 6; ds += 1.5)
+        for (let dcx = -b.px / 2; dcx <= b.px / 2; dcx += 1) {
           consider({
-            cols: b.cols,
-            s: b.s + ds * stepS,
-            px,
-            cx0: (W - (b.cols - 1) * px) / 2 + offBase + doff * stepOff,
-            py: b.py + dpy * stepPy,
-            cy0: b.cy0 + dcy * stepCy,
+            cols: b.cols, s: b.s + ds, px: b.px, cx0: b.cx0 + dcx,
+            py: b.py, cy0: b.cy0,
           });
         }
+    };
+    phaseScanY(); phaseScanX(); phaseScanY();
+    refine();
   }
   return best;
 }
@@ -580,6 +626,8 @@ function detectIcons(imageData) {
   // ドック（下部の列）を別に探す
   let dockBest = null;
   for (let cy = E.h * 0.855; cy <= E.h * 0.97; cy += 2) {
+    const strongRow = cells.filter(c => Math.abs((c.y + c.s / 2) - cy) < p.s * 0.9);
+    if (strongRow.length && strongRow.reduce((a, c) => a + c.score, 0) / strongRow.length >= 0.45) continue;
     const dockCells = [];
     for (let c = 0; c < p.cols; c++) {
       const cx = p.cx0 + c * p.px;
@@ -587,13 +635,22 @@ function detectIcons(imageData) {
       dockCells.push({ x, y, s: p.s, score: cellScore(E, x, y, p.s, true), dock: true });
     }
     const v = gridValue(dockCells);
-    if (!dockBest || v > dockBest.value) dockBest = { value: v, cells: dockCells };
+    const avg = dockCells.reduce((a, c) => a + c.score, 0) / dockCells.length;
+    const metric = v + avg * 0.5;
+    if (!dockBest || metric > dockBest.metric) dockBest = { value: v, metric, cells: dockCells };
   }
-  if (dockBest && dockBest.value > 0.12) {
-    const dockCy = dockBest.cells[0].y + dockBest.cells[0].s / 2;
-    const overlap = cells.filter(c => Math.abs((c.y + c.s / 2) - dockCy) < p.s * 0.9);
-    if (!overlap.length || dockBest.value > gridValue(overlap)) {
-      cells = cells.filter(c => overlap.indexOf(c) < 0).concat(dockBest.cells);
+  if (dockBest) {
+    const dockScores = dockBest.cells.map(c => c.score);
+    const dockAvg = dockScores.reduce((a, b) => a + b, 0) / dockScores.length;
+    const dockMin = Math.min.apply(null, dockScores);
+    const dockOk = dockBest.value > 0.12 || (dockAvg >= 0.17 && dockMin >= 0.12);
+    if (dockOk) {
+      const dockCy = dockBest.cells[0].y + dockBest.cells[0].s / 2;
+      const overlap = cells.filter(c => Math.abs((c.y + c.s / 2) - dockCy) < p.s * 0.9);
+      const overlapAvg = overlap.length ? overlap.reduce((a, c) => a + c.score, 0) / overlap.length : 0;
+      if (!overlap.length || dockAvg > overlapAvg + 0.03) {
+        cells = cells.filter(c => overlap.indexOf(c) < 0).concat(dockBest.cells);
+      }
     }
   }
 
@@ -601,10 +658,10 @@ function detectIcons(imageData) {
   cells.forEach(cell => {
     if (cell.score < 0.3) return;
     let bx = cell.x, by = cell.y, bs = cell.s;
-    let bObj = cell.score * 0.6 + borderScoreOf(E, cell.x, cell.y, cell.s) * 0.4;
+    let bObj = cell.score * 0.6 + borderScoreOf(E, cell.x, cell.y, cell.s, cell.dock) * 0.4;
     for (let dy = -4; dy <= 4; dy += 2) for (let dx = -4; dx <= 4; dx += 2) for (let ds = -3; ds <= 6; ds += 1.5) {
       const nx = cell.x + dx - ds / 2, ny = cell.y + dy - ds / 2, ns = cell.s + ds;
-      const obj = cellScore(E, nx, ny, ns, cell.dock) * 0.6 + borderScoreOf(E, nx, ny, ns) * 0.4 - Math.abs(ds) * 0.01 - (Math.abs(dx) + Math.abs(dy)) * 0.004;
+      const obj = cellScore(E, nx, ny, ns, cell.dock) * 0.6 + borderScoreOf(E, nx, ny, ns, cell.dock) * 0.4 - Math.abs(ds) * 0.01 - (Math.abs(dx) + Math.abs(dy)) * 0.004;
       if (obj > bObj) { bObj = obj; bx = nx; by = ny; bs = ns; }
     }
     cell.x = bx; cell.y = by; cell.s = bs;
@@ -613,13 +670,30 @@ function detectIcons(imageData) {
 
   const scale = origW / img.width;
   const boxes = cells
-    .filter(c => c.score >= 0.3)
+    .filter(c => c.score >= 0.3 || (c.dock && c.score >= 0.14))
     .sort((a, b) => (Math.round(a.y / (a.s * 0.7)) - Math.round(b.y / (b.s * 0.7))) || (a.x - b.x))
     .map(c => ({
       x: c.x * scale, y: c.y * scale, s: c.s * scale,
       score: c.score, dock: c.dock,
       included: c.score >= 0.42 && !(c.s > p.s * 1.14 && c.score < 0.65),
     }));
+  const rowGroups = {};
+  boxes.forEach(b => {
+    const key = (b.dock ? 'dock' : 'row') + Math.round(b.y / (b.s * 0.7));
+    (rowGroups[key] = rowGroups[key] || []).push(b);
+  });
+  Object.keys(rowGroups).forEach(key => {
+    const group = rowGroups[key];
+    if (group.length < 3) return;
+    const avg = group.reduce((a, b) => a + b.score, 0) / group.length;
+    const min = Math.min.apply(null, group.map(b => b.score));
+    const includedCount = group.filter(b => b.included).length;
+    if (key.indexOf('dock') === 0) {
+      if (avg >= 0.17 && min >= 0.12) group.forEach(b => { if (b.score >= 0.15) b.included = true; });
+    } else if (includedCount >= Math.ceil(group.length / 2)) {
+      group.forEach(b => { if (b.score >= 0.34) b.included = true; });
+    }
+  });
   const included = boxes.filter(b => b.included);
   const meanScore = included.length ? included.reduce((a, b) => a + b.score, 0) / included.length : 0;
   let ok = true, reason = null;
@@ -629,7 +703,7 @@ function detectIcons(imageData) {
   return {
     ok, reason, boxes, width: origW, height: origH,
     count: included.length, meanScore,
-    grid: { cols: p.cols, iconSize: p.s * scale },
+    grid: { cols: p.cols, iconSize: p.s * scale, px: p.px * scale, cx0: p.cx0 * scale, py: p.py * scale, cy0: p.cy0 * scale },
   };
 }
 
@@ -637,8 +711,8 @@ if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
     clamp, hashString, rngFromSeed, todayString, analyzeIconPixels,
     signatureFromPixels, elementFromFeatures, statsFromFeatures, makeFighter,
-    MatchEngine, simulateMatch, buildBracket, roundName, detectIcons,
-    downsampleImageData, ELEMENTS,
+    MatchEngine, simulateMatch, buildBracket, roundName, detectIcons, luckElement,
+    downsampleImageData, ELEMENTS, _buildEdgeIntegral: buildEdgeIntegral, _cellScore: cellScore, _borderScoreOf: borderScoreOf, _rectMean: rectMean, _searchGrid: searchGrid,
   };
 }
 
@@ -651,12 +725,13 @@ if (typeof document !== 'undefined') {
   const state = {
     source: null, sourceW: 0, sourceH: 0, boxes: [], addMode: false,
     speed: 1, paused: false, skipMatch: false, skipAll: false,
-    runId: 0, soundOn: false, audio: null, champion: null, wins: {},
+    runId: 0, soundOn: false, audio: null, champion: null, wins: {}, predictId: null, roundFactor: 1,
   };
 
   const d = new Date();
   $('dateBadge').textContent = '📅 ' + d.getFullYear() + '年' + (d.getMonth() + 1) + '月' + d.getDate() +
-    '日のステータス（同じ日は同じ・翌日は変わるよ）';
+    '日のステータス（同じ日は同じ・翌日は変わるよ）／今日のラッキーは' +
+    ELEMENTS[luckElement(dateStr)].label + '✨';
 
   function cropDataUrl(box, padRatio, outSize) {
     const pad = box.s * padRatio;
@@ -777,6 +852,22 @@ if (typeof document !== 'undefined') {
       clamp(val / max * 100, 3, 100) + '%"></i></span><span>' + val + '</span></div>';
     return line('HP', f.hp, 170, '') + line('攻撃', f.atk, 30, 'atk') + line('防御', f.def, 15, 'def');
   }
+  function reasonText(f) {
+    const feat = f.features || {};
+    const sat = feat.sat > 0.55 ? '鮮やか' : feat.sat > 0.28 ? 'ほどよい色' : '落ち着いた色';
+    const val = feat.val > 0.72 ? '明るめ' : feat.val < 0.34 ? '暗め' : '中くらいの明るさ';
+    const dom = Math.round((feat.dominantRatio || 0) * 100);
+    return '色の判定：' + ELEMENTS[f.element].colorName.replace(/の$/, '') + '系' + dom + '%・' + sat + '・' + val;
+  }
+  function renderPredictOptions() {
+    const sel = $('predictSelect');
+    const included = state.boxes.filter(b => b.included).map(b => b.fighter);
+    const prev = state.predictId;
+    sel.innerHTML = '<option value="">予想しない</option>' + included.map(f =>
+      '<option value="' + f.id + '">' + esc(f.name) + '（総合力' + f.power + '）</option>').join('');
+    if (prev && included.some(f => f.id === prev)) sel.value = prev;
+    else { sel.value = ''; state.predictId = null; }
+  }
   function renderRoster() {
     const roster = $('roster');
     roster.innerHTML = '';
@@ -791,13 +882,15 @@ if (typeof document !== 'undefined') {
         '<div class="type">' + esc(f.typeLabel) + (box.dock ? '・ドック' : '') + '</div></div></div>' +
         statLines(f) +
         '<div class="skill">技：<b>' + esc(f.skill.name) + '</b><br>' + esc(f.skill.desc) + '</div>' +
-        '<div class="power">総合力 ' + f.power + (box.included ? '' : '（除外中）') + '</div>';
+        '<div class="muted" style="font-size:11.5px;margin-top:7px">' + esc(reasonText(f)) + '</div>' +
+        '<div class="power">総合力 ' + f.power + (f.lucky ? ' ✨ラッキー' : '') + (box.included ? '' : '（除外中）') + '</div>';
       el.addEventListener('click', () => {
         box.included = !box.included;
         renderBoxes(); renderRoster();
       });
       roster.appendChild(el);
     });
+    renderPredictOptions();
   }
 
   /* --- 画像の受け取り --- */
@@ -956,6 +1049,21 @@ if (typeof document !== 'undefined') {
     sideEl.appendChild(el);
     setTimeout(() => el.remove(), 1050);
   }
+  const ELEMENT_EMOJI = { fire: '🔥', gold: '✨', thunder: '⚡', nature: '🌿', water: '💧', ice: '❄️', violet: '🔮', sakura: '🌸', light: '🌟', dark: '🌑', iron: '🛡️', rainbow: '🌈' };
+  function projectile(actorIdx, element) {
+    const arena = document.querySelector('.arena');
+    if (!arena) return;
+    const el = document.createElement('div');
+    el.className = 'projectile';
+    el.textContent = ELEMENT_EMOJI[element] || '💥';
+    el.style.left = actorIdx === 0 ? '22%' : '72%';
+    arena.appendChild(el);
+    requestAnimationFrame(() => {
+      el.style.transform = 'translateX(' + (actorIdx === 0 ? '46vw' : '-46vw') + ') scale(1.35) rotate(24deg)';
+      if (window.innerWidth > 700) el.style.transform = 'translateX(' + (actorIdx === 0 ? '330px' : '-330px') + ') scale(1.35) rotate(24deg)';
+    });
+    setTimeout(() => el.remove(), 420);
+  }
   function addLog(html) {
     const log = $('log');
     const div = document.createElement('div');
@@ -1016,12 +1124,17 @@ if (typeof document !== 'undefined') {
       atkEl.classList.remove('lunge-r', 'lunge-l');
       void atkEl.offsetWidth;
       atkEl.classList.add(ev.actor === 0 ? 'lunge-r' : 'lunge-l');
-      await sleep((ev.type === 'skill' ? 430 : 300) / state.speed);
+      if (ev.type === 'skill') projectile(ev.actor, (ev.actor === 0 ? a : b).element);
+      await sleep((ev.type === 'skill' ? 430 : 300) / state.speed / state.roundFactor);
       if (runId !== state.runId) return null;
       if (ev.damage > 0) {
         defEl.classList.remove('hit'); void defEl.offsetWidth; defEl.classList.add('hit');
         floatText(defEl, '-' + ev.damage + (ev.crit ? ' 会心!' : ''), '');
         beep(ev.type === 'skill' ? 220 : 330, 0.14, 'square');
+        if (ev.type === 'skill') {
+          const card = $('battleCard');
+          card.classList.remove('shake'); void card.offsetWidth; card.classList.add('shake');
+        }
       }
       if (ev.missed) floatText(defEl, ev.type === 'dodge' ? 'かわした!' : '動けない…', 'skill');
       if (ev.heal > 0) { floatText(atkEl, '+' + ev.heal, 'heal'); atkEl.classList.add('healglow'); }
@@ -1033,10 +1146,10 @@ if (typeof document !== 'undefined') {
         $('skillBanner').textContent = '🏆 ' + engine.winner.name + ' の勝ち！';
         addLog('🏆 <b>' + esc(engine.winner.name) + '</b>の勝ち！');
         beep(660, 0.16, 'sine'); setTimeout(() => beep(880, 0.2, 'sine'), 140);
-        await sleep(950 / state.speed);
+        await sleep(950 / state.speed / state.roundFactor);
         return engine.winner;
       }
-      await sleep(430 / state.speed);
+      await sleep(430 / state.speed / state.roundFactor);
     }
     return engine.winner;
   }
@@ -1067,6 +1180,7 @@ if (typeof document !== 'undefined') {
     addLog('🎉 ' + fighters.length + '個のアイコンでトーナメント開始！総合力の高い順にシードされるよ。');
     const resultLines = [];
     while (slots.length > 1) {
+      state.roundFactor = slots.length > 8 ? 1.9 : slots.length > 4 ? 1.25 : slots.length === 2 ? 0.82 : 1;
       const label = slots.length <= 8 ? roundName(slots.length) : roundIdx + '回戦';
       const next = [];
       let matchInRound = 0;
@@ -1084,17 +1198,20 @@ if (typeof document !== 'undefined') {
         matchInRound++; played++;
         $('roundLabel').textContent = label + (realMatches > 1 ? '　第' + matchInRound + '試合 / ' + realMatches + '試合' : '');
         $('matchLabel').textContent = a.name + ' vs ' + b.name;
-        $('progressLine').textContent = '残り' + aliveIds.size + '個 ・ 全' + totalMatches + '試合中 ' + played + '試合目';
+        const predicted = fighters.find(f => f.id === state.predictId);
+        $('progressLine').textContent = '残り' + aliveIds.size + '個 ・ 全' + totalMatches + '試合中 ' + played + '試合目' +
+          (predicted ? ' ・ 🔮予想：' + predicted.name + (aliveIds.has(predicted.id) ? '（生存中）' : '（敗退…）') : '');
         const winner = await playMatch(a, b, runId);
         if (!winner || runId !== state.runId) return;
         const loser = winner === a ? b : a;
         aliveIds.delete(loser.id);
         state.wins[winner.id].push(loser);
         resultLines.push(label + '：<b>' + esc(winner.name) + '</b> ○―● ' + esc(loser.name));
+        if (loser.power - winner.power >= 18) addLog('😲 番狂わせ！総合力' + winner.power + 'の<b>' + esc(winner.name) + '</b>が格上を倒した！');
         $('results').innerHTML = resultLines.map(l => '<div>' + l + '</div>').join('');
         renderAlive(fighters, aliveIds);
         next.push(winner);
-        if (!state.skipAll) await sleep(500 / state.speed);
+        if (!state.skipAll) await sleep(500 / state.speed / state.roundFactor);
       }
       slots = next; roundIdx++;
     }
@@ -1120,7 +1237,8 @@ if (typeof document !== 'undefined') {
       '<div class="type" style="color:var(--accent2)">' + esc(f.typeLabel) + '・総合力 ' + f.power + '</div>' +
       '<div style="max-width:340px;margin:14px auto;text-align:left">' + statLines(f) +
       '<div class="skill">技：<b>' + esc(f.skill.name) + '</b><br>' + esc(f.skill.desc) + '</div></div>' +
-      '<p class="path">' + fighters.length + '個のアイコンの中で今日いちばん強かったのはこの子だよ🎉<br>' +
+      '<p class="path">' + predictResultHtml(f) +
+      fighters.length + '個のアイコンの中で今日いちばん強かったのはこの子だよ🎉<br>' +
       (beaten.length ? '倒した相手：' + beaten.map(x => esc(x.name)).join(' → ') : '') + '</p>' +
       '<div class="btnrow" style="justify-content:center">' +
       '<button class="btn primary" id="againBtn" type="button">もう一度見る</button>' +
@@ -1150,6 +1268,21 @@ if (typeof document !== 'undefined') {
       }
     });
     $('cardBtn').addEventListener('click', () => saveChampionCard(f, fighters.length));
+  }
+
+  function predictResultHtml(champion) {
+    if (!state.predictId) return '';
+    const hit = state.predictId === champion.id;
+    let record = { attempts: 0, hits: 0, lastDate: null };
+    try { record = JSON.parse(localStorage.getItem('iconBattlePredict') || 'null') || record; } catch (e) { /* 保存できない環境では記録なし */ }
+    if (record.lastDate !== dateStr) {
+      record.attempts++; if (hit) record.hits++;
+      record.lastDate = dateStr;
+      try { localStorage.setItem('iconBattlePredict', JSON.stringify(record)); } catch (e) { /* 同上 */ }
+    }
+    return hit
+      ? '🔮 優勝予想的中！すごい！（通算 ' + record.hits + ' / ' + record.attempts + ' 回的中）<br>'
+      : '🔮 優勝予想は外れ…（通算 ' + record.hits + ' / ' + record.attempts + ' 回的中）明日また当ててね。<br>';
   }
 
   function saveChampionCard(f, total) {
@@ -1199,6 +1332,7 @@ if (typeof document !== 'undefined') {
     img.src = f.img;
   }
 
+  $('predictSelect').addEventListener('change', e => { state.predictId = e.target.value || null; });
   $('startBtn').addEventListener('click', runTournament);
   $('pauseBtn').addEventListener('click', () => {
     state.paused = !state.paused;
