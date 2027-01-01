@@ -130,5 +130,28 @@ hist = core.mergeHistoryEntry(hist, { date: '2027-01-03', name: 'B', demo: true 
 hist = core.mergeHistoryEntry(hist, { date: '2027-01-03', name: 'C', demo: false });
 check('同じ日は1件で新しい方が残る', hist.length === 2 && hist[0].date === '2027-01-03' && hist[0].name === 'C');
 
+/* 物理バトル */
+{
+  const bodies = [
+    { x: 60, y: 200, vx: -500, vy: 0, r: 60, homeSide: 0, angle: 0, squash: 0, dead: false },
+    { x: 660, y: 200, vx: 500, vy: 0, r: 60, homeSide: 1, angle: 0, squash: 0, dead: false },
+  ];
+  core.physicsStep(bodies, 720, 430, 1 / 60);
+  check('壁で跳ね返る', bodies[0].vx > 0 && bodies[1].vx < 0);
+  const pair = [
+    { x: 300, y: 200, vx: 420, vy: 0, r: 60, homeSide: 0, angle: 0, squash: 0, dead: false },
+    { x: 410, y: 200, vx: -420, vy: 0, r: 60, homeSide: 1, angle: 0, squash: 0, dead: false },
+  ];
+  core.physicsStep(pair, 720, 430, 1 / 60);
+  check('アイコン同士がぶつかって離れる', pair[0].vx < 420 && pair[1].vx > -420 &&
+    Math.hypot(pair[1].x - pair[0].x, pair[1].y - pair[0].y) >= 118);
+  const faller = [{ x: 360, y: 340, vx: 0, vy: 500, r: 60, homeSide: 0, angle: 0, squash: 0, dead: false }];
+  core.physicsStep(faller, 720, 430, 1 / 60);
+  check('床で跳ね上がる', faller[0].vy < 0 && faller[0].y <= 430 - 26 - 60 + 0.01);
+  const dead = [{ x: 360, y: 330, vx: 0, vy: 500, r: 60, homeSide: 0, angle: 0, squash: 0, dead: true }];
+  core.physicsStep(dead, 720, 430, 1 / 60);
+  check('負けたアイコンは床を抜けて落ちる', dead[0].y > 330 && dead[0].vy > 0);
+}
+
 console.log(failures ? `\n${failures}件 FAIL` : '\n全部 PASS');
 process.exit(failures ? 1 : 0);

@@ -739,12 +739,56 @@ function mergeHistoryEntry(entries, entry) {
   return next.slice(0, 60);
 }
 
+/* 跳ね回る物理バトルの物理ステップ。勝敗は対戦エンジンが決め、こちらは見た目だけ */
+function physicsStep(bodies, W, H, dt) {
+  const floor = H - 26, gravity = 980;
+  bodies.forEach(b => {
+    b.vy += gravity * dt;
+    b.x += b.vx * dt;
+    b.y += b.vy * dt;
+    if (b.x < b.r) { b.x = b.r; b.vx = Math.abs(b.vx) * 0.86; b.squash = 1; }
+    if (b.x > W - b.r) { b.x = W - b.r; b.vx = -Math.abs(b.vx) * 0.86; b.squash = 1; }
+    if (b.y < b.r) { b.y = b.r; b.vy = Math.abs(b.vy) * 0.8; }
+    if (!b.dead && b.y > floor - b.r) {
+      b.y = floor - b.r;
+      if (Math.abs(b.vy) > 130) b.squash = 1;
+      b.vy = -Math.abs(b.vy) * 0.78;
+      if (Math.abs(b.vy) < 95) b.vy = -95 - Math.abs(b.vx) * 0.12; // 止まらず跳ね続ける
+      b.vx *= 0.985;
+    }
+    if (Math.abs(b.vx) < 55 && !b.dead) b.vx += (b.homeSide === 0 ? 1 : -1) * 160 * dt;
+    b.angle += b.vx * dt * 0.0016 + (b.dead ? 5.2 * dt : 0);
+    b.angle = clamp(b.angle, -0.42, 0.42) * (b.dead ? 1 : 0.995);
+    if (b.dead) b.angle += 4.5 * dt;
+    b.squash = Math.max(0, (b.squash || 0) - dt * 5);
+  });
+  for (let i = 0; i < bodies.length; i++) for (let j = i + 1; j < bodies.length; j++) {
+    const a = bodies[i], b = bodies[j];
+    if (a.dead || b.dead) continue;
+    const dx = b.x - a.x, dy = b.y - a.y;
+    const dist = Math.hypot(dx, dy), min = a.r + b.r;
+    if (dist > 0 && dist < min) {
+      const nx = dx / dist, ny = dy / dist, overlap = (min - dist) / 2;
+      a.x -= nx * overlap; a.y -= ny * overlap;
+      b.x += nx * overlap; b.y += ny * overlap;
+      const rvx = b.vx - a.vx, rvy = b.vy - a.vy;
+      const vn = rvx * nx + rvy * ny;
+      if (vn < 0) {
+        const impulse = -vn * 0.92;
+        a.vx -= impulse * nx; a.vy -= impulse * ny;
+        b.vx += impulse * nx; b.vy += impulse * ny;
+        a.squash = 1; b.squash = 1;
+      }
+    }
+  }
+}
+
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
     clamp, hashString, rngFromSeed, todayString, analyzeIconPixels,
     signatureFromPixels, elementFromFeatures, statsFromFeatures, makeFighter,
     MatchEngine, simulateMatch, buildBracket, roundName, detectIcons, luckElement,
-    downsampleImageData, ELEMENTS, signatureDistance, findCustomName, mergeHistoryEntry, _buildEdgeIntegral: buildEdgeIntegral, _cellScore: cellScore, _borderScoreOf: borderScoreOf, _rectMean: rectMean, _searchGrid: searchGrid,
+    downsampleImageData, ELEMENTS, signatureDistance, findCustomName, mergeHistoryEntry, physicsStep, _buildEdgeIntegral: buildEdgeIntegral, _cellScore: cellScore, _borderScoreOf: borderScoreOf, _rectMean: rectMean, _searchGrid: searchGrid,
   };
 }
 
@@ -1085,8 +1129,7 @@ if (typeof document !== 'undefined') {
 
   /* --- トーナメント再生 --- */
   function sideHtml(f, side) {
-    return '<img class="icon" src="' + f.img + '" alt="">' +
-      '<div class="name">' + esc(f.name) + '</div>' +
+    return '<div class="name"><img class="miniicon" src="' + f.img + '" alt="">' + esc(f.name) + '</div>' +
       '<div class="type">' + esc(f.typeLabel) + '・総合力' + f.power + '</div>' +
       '<div class="hpwrap"><div class="hpbar" id="hpbar-' + side + '"><i style="width:100%"></i></div>' +
       '<div class="hptext"><span>HP</span><span id="hptext-' + side + '">' + f.maxHp + ' / ' + f.maxHp + '</span></div>' +
@@ -1102,28 +1145,6 @@ if (typeof document !== 'undefined') {
     $('hptext-' + side).textContent = snap.hp + ' / ' + snap.maxHp +
       (snap.shield > 0 ? '（バリア' + snap.shield + '）' : '');
     $('gauge-' + side).style.width = snap.gauge + '%';
-  }
-  function floatText(sideEl, text, cls) {
-    const el = document.createElement('div');
-    el.className = 'floatnum ' + (cls || '');
-    el.textContent = text;
-    sideEl.appendChild(el);
-    setTimeout(() => el.remove(), 1050);
-  }
-  const ELEMENT_EMOJI = { fire: '🔥', gold: '✨', thunder: '⚡', nature: '🌿', water: '💧', ice: '❄️', violet: '🔮', sakura: '🌸', light: '🌟', dark: '🌑', iron: '🛡️', rainbow: '🌈' };
-  function projectile(actorIdx, element) {
-    const arena = document.querySelector('.arena');
-    if (!arena) return;
-    const el = document.createElement('div');
-    el.className = 'projectile';
-    el.textContent = ELEMENT_EMOJI[element] || '💥';
-    el.style.left = actorIdx === 0 ? '22%' : '72%';
-    arena.appendChild(el);
-    requestAnimationFrame(() => {
-      el.style.transform = 'translateX(' + (actorIdx === 0 ? '46vw' : '-46vw') + ') scale(1.35) rotate(24deg)';
-      if (window.innerWidth > 700) el.style.transform = 'translateX(' + (actorIdx === 0 ? '330px' : '-330px') + ') scale(1.35) rotate(24deg)';
-    });
-    setTimeout(() => el.remove(), 420);
   }
   function addLog(html) {
     const log = $('log');
@@ -1154,6 +1175,216 @@ if (typeof document !== 'undefined') {
     while (state.paused && runId === state.runId && !state.skipAll && !state.skipMatch) await sleep(120);
   }
 
+  const ELEMENT_COLORS = {
+    fire: '#ff6b35', gold: '#ffd166', thunder: '#ffe93d', nature: '#69f0ae',
+    water: '#4db2ff', ice: '#a5f3fc', violet: '#c39bff', sakura: '#ff9ecb',
+    light: '#fff3b0', dark: '#8b7bb8', iron: '#c0c8d8', rainbow: '#ff8fab',
+  };
+  function createPhysicsArena(a, b, seedStr) {
+    const canvas = $('physicsCanvas');
+    const ctx = canvas.getContext('2d');
+    const W = canvas.width, H = canvas.height, floor = H - 26;
+    const rng = rngFromSeed(seedStr + '|physics');
+    const bodies = [a, b].map((f, i) => {
+      const img = new Image();
+      img.src = f.img;
+      return {
+        f, img, homeSide: i, r: 60,
+        x: i === 0 ? 150 : W - 150, y: 92 + rng() * 50,
+        vx: (i === 0 ? 1 : -1) * (190 + rng() * 90), vy: -60 - rng() * 80,
+        angle: 0, squash: 0, dead: false, flash: 0,
+      };
+    });
+    const particles = [], floaters = [];
+    let raf = 0, last = performance.now(), running = true, shake = 0, winnerIdx = -1;
+    const dots = Array.from({ length: 46 }, () => [rng() * W, rng() * (H - 90), 1.5 + rng() * 3]);
+
+    function burst(x, y, color, count, power) {
+      for (let i = 0; i < count; i++) {
+        const ang = rng() * Math.PI * 2, sp = (0.35 + rng()) * (power || 260);
+        particles.push({
+          x, y, vx: Math.cos(ang) * sp, vy: Math.sin(ang) * sp - 130,
+          life: 0.55 + rng() * 0.45, maxLife: 1, color, size: 3 + rng() * 6,
+        });
+      }
+    }
+    function floater(body, text, color, size) {
+      floaters.push({ x: body.x, y: body.y - body.r - 18, text, color: color || '#fff', size: size || 40, life: 1 });
+    }
+    function roundRectPath(x, y, w, h, r) {
+      ctx.beginPath();
+      ctx.moveTo(x + r, y);
+      ctx.arcTo(x + w, y, x + w, y + h, r); ctx.arcTo(x + w, y + h, x, y + h, r);
+      ctx.arcTo(x, y + h, x, y, r); ctx.arcTo(x, y, x + w, y, r);
+      ctx.closePath();
+    }
+    function drawBody(body) {
+      const s = body.r * 2;
+      ctx.save();
+      ctx.translate(body.x, body.y);
+      // 影
+      ctx.save();
+      ctx.translate(0, floor - body.y);
+      const sh = clamp(1 - (floor - body.y) / 420, 0.18, 0.75);
+      ctx.fillStyle = 'rgba(0,0,0,' + (0.34 * sh) + ')';
+      ctx.beginPath(); ctx.ellipse(0, 8, body.r * 0.82 * sh + 14, 11, 0, 0, 7); ctx.fill();
+      ctx.restore();
+      ctx.rotate(body.angle);
+      const sq = body.squash || 0;
+      ctx.scale(1 + sq * 0.13, 1 - sq * 0.13);
+      if (body.dead) ctx.globalAlpha = clamp(1.35 - (body.y - floor) / 260, 0, 1);
+      roundRectPath(-body.r, -body.r, s, s, 30);
+      ctx.save(); ctx.clip();
+      if (body.img.complete && body.img.naturalWidth) ctx.drawImage(body.img, -body.r, -body.r, s, s);
+      else {
+        const avg = body.f.features && body.f.features.avg ? body.f.features.avg : [90, 100, 160];
+        ctx.fillStyle = 'rgb(' + avg.join(',') + ')'; ctx.fillRect(-body.r, -body.r, s, s);
+      }
+      if (body.flash > 0) {
+        ctx.fillStyle = 'rgba(255,255,255,' + (body.flash * 0.65) + ')';
+        ctx.fillRect(-body.r, -body.r, s, s);
+      }
+      ctx.restore();
+      ctx.strokeStyle = ELEMENT_COLORS[body.f.element] || '#fff';
+      ctx.lineWidth = 4;
+      roundRectPath(-body.r, -body.r, s, s, 30); ctx.stroke();
+      ctx.restore();
+      // 名前
+      const label = body.f.name.length > 14 ? body.f.name.slice(0, 14) + '…' : body.f.name;
+      ctx.font = '800 21px sans-serif';
+      const tw = ctx.measureText(label).width + 24;
+      const lx = clamp(body.x - tw / 2, 6, W - tw - 6);
+      const ly = clamp(body.y + body.r + 10, 8, H - 38);
+      ctx.fillStyle = 'rgba(8,10,28,0.72)';
+      roundRectPath(lx, ly, tw, 31, 16); ctx.fill();
+      ctx.fillStyle = '#fff'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.fillText(label, lx + tw / 2, ly + 17);
+    }
+    function draw() {
+      ctx.save();
+      if (shake > 0) ctx.translate((rng() - 0.5) * shake, (rng() - 0.5) * shake);
+      const grad = ctx.createLinearGradient(0, 0, 0, H);
+      grad.addColorStop(0, '#232a5e'); grad.addColorStop(0.72, '#171b3d'); grad.addColorStop(1, '#10142b');
+      ctx.fillStyle = grad; ctx.fillRect(-20, -20, W + 40, H + 40);
+      ctx.fillStyle = 'rgba(170,200,255,0.35)';
+      dots.forEach(d => { ctx.beginPath(); ctx.arc(d[0], d[1], d[2], 0, 7); ctx.fill(); });
+      ctx.fillStyle = 'rgba(255,209,102,0.16)';
+      ctx.fillRect(0, floor, W, H - floor);
+      ctx.fillStyle = '#ffd166'; ctx.fillRect(0, floor, W, 4);
+      ctx.font = '1000 italic 44px sans-serif'; ctx.textAlign = 'center';
+      ctx.fillStyle = 'rgba(255,209,102,0.2)';
+      ctx.fillText('VS', W / 2, 62);
+      bodies.forEach(drawBody);
+      particles.forEach(pt => {
+        ctx.globalAlpha = clamp(pt.life / pt.maxLife, 0, 1);
+        ctx.fillStyle = pt.color;
+        ctx.beginPath(); ctx.arc(pt.x, pt.y, pt.size, 0, 7); ctx.fill();
+      });
+      ctx.globalAlpha = 1;
+      floaters.forEach(fl => {
+        ctx.globalAlpha = clamp(fl.life, 0, 1);
+        ctx.font = '1000 ' + fl.size + 'px sans-serif';
+        ctx.textAlign = 'center';
+        ctx.lineWidth = 7; ctx.strokeStyle = 'rgba(20,8,20,0.75)';
+        ctx.strokeText(fl.text, fl.x, fl.y);
+        ctx.fillStyle = fl.color;
+        ctx.fillText(fl.text, fl.x, fl.y);
+      });
+      ctx.globalAlpha = 1;
+      ctx.restore();
+    }
+    function frame(now) {
+      if (!running) return;
+      const rawDt = Math.min(0.05, (now - last) / 1000);
+      last = now;
+      if (!state.paused) {
+        let simDt = rawDt * state.speed * state.roundFactor;
+        const steps = Math.min(14, Math.max(1, Math.ceil(simDt / (1 / 60))));
+        const dt = simDt / steps;
+        for (let i = 0; i < steps; i++) {
+          if (winnerIdx >= 0) {
+            const w = bodies[winnerIdx];
+            if (!w.dead && w.y >= floor - w.r - 2 && w.vy > -160) w.vy = -560;
+          }
+          physicsStep(bodies, W, H, dt);
+        }
+        bodies.forEach(body => { body.flash = Math.max(0, body.flash - rawDt * 4.5); });
+        for (let i = particles.length - 1; i >= 0; i--) {
+          const pt = particles[i];
+          pt.life -= rawDt * state.speed;
+          pt.vy += 620 * rawDt; pt.x += pt.vx * rawDt; pt.y += pt.vy * rawDt;
+          if (pt.life <= 0) particles.splice(i, 1);
+        }
+        for (let i = floaters.length - 1; i >= 0; i--) {
+          const fl = floaters[i];
+          fl.life -= rawDt * 1.15; fl.y -= 62 * rawDt;
+          if (fl.life <= 0) floaters.splice(i, 1);
+        }
+        shake = Math.max(0, shake - rawDt * 34);
+      }
+      draw();
+      raf = requestAnimationFrame(frame);
+    }
+    raf = requestAnimationFrame(frame);
+
+    return {
+      bodies,
+      launch(ev) {
+        const atk = bodies[ev.actor], def = bodies[ev.defender];
+        const dir = def.x >= atk.x ? 1 : -1;
+        const power = ev.type === 'skill' ? 640 : 500;
+        atk.vx = dir * power;
+        atk.vy = Math.min(atk.vy, ev.type === 'skill' ? -430 : -330);
+        atk.squash = 0.6;
+        if (ev.type === 'skill') burst(atk.x, atk.y, ELEMENT_COLORS[atk.f.element], 22, 240);
+      },
+      distance() {
+        return Math.hypot(bodies[1].x - bodies[0].x, bodies[1].y - bodies[0].y);
+      },
+      impact(ev) {
+        const atk = bodies[ev.actor], def = bodies[ev.defender];
+        const dir = def.x >= atk.x ? 1 : -1;
+        def.flash = 1; def.squash = 1;
+        def.vx = dir * (ev.type === 'skill' ? 560 : 400);
+        def.vy = ev.type === 'skill' ? -520 : -390;
+        atk.vx = -dir * 190;
+        burst(def.x, def.y, ELEMENT_COLORS[atk.f.element], ev.type === 'skill' ? 42 : 20,
+          ev.type === 'skill' ? 390 : 270);
+        floater(def, '-' + ev.damage + (ev.crit ? ' 会心!' : ''), ev.crit ? '#ffd166' : '#ffffff',
+          ev.crit || ev.type === 'skill' ? 48 : 40);
+        if (ev.type === 'skill' || ev.crit) shake = 15;
+      },
+      dodge(ev) {
+        const def = bodies[ev.defender];
+        def.vx = (def.x < W / 2 ? -1 : 1) * 470;
+        def.vy = -560;
+        floater(def, 'かわした!', '#6ee7ff', 34);
+      },
+      miss(ev) {
+        const atk = bodies[ev.actor];
+        atk.vx *= 0.25; atk.squash = 1;
+        floater(atk, '動けない…', '#c39bff', 32);
+      },
+      heal(ev) {
+        const atk = bodies[ev.actor];
+        burst(atk.x, atk.y, '#69f0ae', 24, 190);
+        floater(atk, '+' + ev.heal, '#69f0ae', 38);
+      },
+      dot(ev) {
+        floater(bodies[ev.actor], '-' + ev.dotDamage, '#ff9ecb', 32);
+      },
+      finish(winner) {
+        winnerIdx = winner;
+        const loser = bodies[1 - winner];
+        loser.dead = true;
+        loser.vx = (loser.x < W / 2 ? -1 : 1) * 260;
+        loser.vy = -430;
+        burst(bodies[winner].x, bodies[winner].y - 40, '#ffd166', 52, 360);
+      },
+      stop() { running = false; cancelAnimationFrame(raf); },
+    };
+  }
+
   async function playMatch(a, b, runId) {
     const engine = new MatchEngine(a, b, dateStr + '|' + a.signature + '|' + b.signature);
     $('sideL').innerHTML = sideHtml(a, 'L');
@@ -1163,55 +1394,75 @@ if (typeof document !== 'undefined') {
     updateSide('L', snap0[0]); updateSide('R', snap0[1]);
     $('skillBanner').textContent = '';
     addLog('⚔️ <b>' + esc(a.name) + '</b>（' + esc(a.typeLabel) + '） vs <b>' + esc(b.name) + '</b>（' + esc(b.typeLabel) + '）');
+    const arena = createPhysicsArena(a, b, dateStr + '|' + a.signature + '|' + b.signature);
     const sides = [$('sideL'), $('sideR')];
+    const waitMs = async ms => {
+      let waited = 0;
+      while (waited < ms && runId === state.runId && !state.skipAll && !state.skipMatch) {
+        await waitWhilePaused(runId);
+        await sleep(30);
+        waited += 30 * state.speed * state.roundFactor;
+      }
+    };
+    await waitMs(620); // アイコンが落ちて跳ね始めるのを見せる
     let ev;
     while ((ev = engine.nextTurn()) !== null) {
-      if (runId !== state.runId) return null;
+      if (runId !== state.runId) { arena.stop(); return null; }
       if (state.skipAll || state.skipMatch) {
-        // 残りを一気に計算（結果は通常再生と同じ）
         let last = ev;
         while (!last.finished) { const n = engine.nextTurn(); if (!n) break; last = n; }
         updateSide('L', last.after[0]); updateSide('R', last.after[1]);
         sides[last.winner].classList.remove('down');
         sides[1 - last.winner].classList.add('down');
+        arena.finish(last.winner);
         addLog('🏆 <b>' + esc(engine.winner.name) + '</b>の勝ち！（' + engine.turnCount + 'ターン）');
         state.skipMatch = false;
+        await sleep(state.skipAll ? 160 : 520);
+        arena.stop();
         return engine.winner;
       }
       await waitWhilePaused(runId);
-      if (runId !== state.runId) return null;
-      const atkEl = sides[ev.actor], defEl = sides[ev.defender];
+      if (runId !== state.runId) { arena.stop(); return null; }
       $('skillBanner').textContent = ev.type === 'skill' ? '✨ ' + ev.skillName + ' ✨' : '';
-      atkEl.classList.remove('lunge-r', 'lunge-l');
-      void atkEl.offsetWidth;
-      atkEl.classList.add(ev.actor === 0 ? 'lunge-r' : 'lunge-l');
-      if (ev.type === 'skill') projectile(ev.actor, (ev.actor === 0 ? a : b).element);
-      await sleep((ev.type === 'skill' ? 430 : 300) / state.speed / state.roundFactor);
-      if (runId !== state.runId) return null;
-      if (ev.damage > 0) {
-        defEl.classList.remove('hit'); void defEl.offsetWidth; defEl.classList.add('hit');
-        floatText(defEl, '-' + ev.damage + (ev.crit ? ' 会心!' : ''), '');
-        beep(ev.type === 'skill' ? 220 : 330, 0.14, 'square');
-        if (ev.type === 'skill') {
-          const card = $('battleCard');
-          card.classList.remove('shake'); void card.offsetWidth; card.classList.add('shake');
+      if (ev.type === 'miss') {
+        arena.miss(ev);
+        await waitMs(520);
+      } else {
+        arena.launch(ev);
+        // ぶつかるまで待つ（長くても上限まで）
+        let waited = 0;
+        const limit = ev.type === 'skill' ? 780 : 640;
+        while (runId === state.runId && !state.skipAll && !state.skipMatch && waited < limit) {
+          await waitWhilePaused(runId);
+          await sleep(24);
+          waited += 24 * state.speed * state.roundFactor;
+          if (waited > 170 && arena.distance() < 132) break;
         }
+        if (runId !== state.runId) { arena.stop(); return null; }
+        if (ev.type === 'dodge') arena.dodge(ev);
+        else if (ev.damage > 0) {
+          arena.impact(ev);
+          beep(ev.type === 'skill' ? 220 : 330, 0.14, 'square');
+        }
+        await waitMs(ev.type === 'skill' ? 430 : 300);
       }
-      if (ev.missed) floatText(defEl, ev.type === 'dodge' ? 'かわした!' : '動けない…', 'skill');
-      if (ev.heal > 0) { floatText(atkEl, '+' + ev.heal, 'heal'); atkEl.classList.add('healglow'); }
-      if (ev.dotDamage) floatText(atkEl, '-' + ev.dotDamage, '');
+      if (ev.heal > 0) arena.heal(ev);
+      if (ev.dotDamage) arena.dot(ev);
       updateSide('L', ev.after[0]); updateSide('R', ev.after[1]);
       addLog(eventLog(ev, a, b));
       if (ev.finished) {
         sides[1 - ev.winner].classList.add('down');
+        arena.finish(ev.winner);
         $('skillBanner').textContent = '🏆 ' + engine.winner.name + ' の勝ち！';
         addLog('🏆 <b>' + esc(engine.winner.name) + '</b>の勝ち！');
         beep(660, 0.16, 'sine'); setTimeout(() => beep(880, 0.2, 'sine'), 140);
-        await sleep(950 / state.speed / state.roundFactor);
+        await sleep(1150 / Math.min(state.speed, 2));
+        arena.stop();
         return engine.winner;
       }
-      await sleep(430 / state.speed / state.roundFactor);
+      await waitMs(240);
     }
+    arena.stop();
     return engine.winner;
   }
 
@@ -1383,7 +1634,7 @@ if (typeof document !== 'undefined') {
       const line = $('champHistoryLine');
       if (line) line.textContent = count >= 2
         ? '👑 このアイコンは通算' + count + '回目の優勝だよ！'
-        : '📖 優勝履歴に記録したよ。下の「優勝履歴」で見返せるよ。';
+        : '📖 優勝履歴に記録したよ。「優勝履歴」欄で見返せるよ。';
     });
   }
 
