@@ -1,0 +1,1232 @@
+'use strict';
+/* ホーム画面アイコン最強決定戦
+   画像解析・ステータス判定・対戦はすべてブラウザ内（このファイル）で完結する。
+   Node から require すると純粋関数だけが使える（テスト用）。 */
+
+const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+const lerp = (a, b, t) => a + (b - a) * t;
+
+function hashString(str) {
+  let h = 2166136261 >>> 0;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
+}
+function rngFromSeed(seedStr) {
+  let a = hashString(seedStr) || 1;
+  return function () {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+function todayString(d) {
+  d = d || new Date();
+  const p = n => String(n).padStart(2, '0');
+  return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate());
+}
+
+/* ---------- 色解析 ---------- */
+function rgbToHsv(r, g, b) {
+  r /= 255; g /= 255; b /= 255;
+  const mx = Math.max(r, g, b), mn = Math.min(r, g, b), d = mx - mn;
+  let h = 0;
+  if (d > 0) {
+    if (mx === r) h = ((g - b) / d) % 6;
+    else if (mx === g) h = (b - r) / d + 2;
+    else h = (r - g) / d + 4;
+    h *= 60; if (h < 0) h += 360;
+  }
+  return [h, mx === 0 ? 0 : d / mx, mx];
+}
+
+/* アイコン切り抜き（正方形RGBA）から色の特徴を取り出す。
+   角の丸みの外側（壁紙）が混ざらないよう、内側だけを見る。 */
+function analyzeIconPixels(data, w, h) {
+  const hueHist = new Array(12).fill(0);
+  const colorBins = new Map();
+  let satSum = 0, valSum = 0, lumSum = 0, lumSq = 0, n = 0;
+  let white = 0, black = 0, colorful = 0, rSum = 0, gSum = 0, bSum = 0;
+  let edgeSum = 0, edgeN = 0;
+  const x0 = Math.floor(w * 0.07), x1 = Math.ceil(w * 0.93);
+  const y0 = Math.floor(h * 0.07), y1 = Math.ceil(h * 0.93);
+  const step = Math.max(1, Math.floor(Math.min(w, h) / 64));
+  let prevRow = null;
+  for (let y = y0; y < y1; y += step) {
+    let prev = null; const row = [];
+    for (let x = x0; x < x1; x += step) {
+      const i = (y * w + x) * 4;
+      const r = data[i], g = data[i + 1], b = data[i + 2];
+      const [hue, sat, val] = rgbToHsv(r, g, b);
+      const lum = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
+      satSum += sat; valSum += val; lumSum += lum; lumSq += lum * lum; n++;
+      rSum += r; gSum += g; bSum += b;
+      if (val > 0.92 && sat < 0.14) white++;
+      if (val < 0.14) black++;
+      if (sat > 0.45 && val > 0.25) colorful++;
+      if (sat > 0.18 && val > 0.12) {
+        hueHist[Math.floor(((hue + 15) % 360) / 30)] += sat * (0.35 + val);
+      }
+      const bin = ((r >> 5) << 6) | ((g >> 5) << 3) | (b >> 5);
+      colorBins.set(bin, (colorBins.get(bin) || 0) + 1);
+      if (prev) { edgeSum += Math.max(Math.abs(r - prev[0]), Math.abs(g - prev[1]), Math.abs(b - prev[2])); edgeN++; }
+      if (prevRow && prevRow[row.length]) {
+        const p = prevRow[row.length];
+        edgeSum += Math.max(Math.abs(r - p[0]), Math.abs(g - p[1]), Math.abs(b - p[2])); edgeN++;
+      }
+      prev = [r, g, b]; row.push(prev);
+    }
+    prevRow = row;
+  }
+  const hueTotal = hueHist.reduce((a, b) => a + b, 0) || 1;
+  const hueRatio = hueHist.map(v => v / hueTotal);
+  let domBin = 0;
+  hueRatio.forEach((v, i) => { if (v > hueRatio[domBin]) domBin = i; });
+  let entropy = 0;
+  colorBins.forEach(c => { const p = c / n; entropy -= p * Math.log2(p); });
+  const lumMean = lumSum / n;
+  return {
+    hueRatio,
+    dominantHue: domBin * 30,
+    dominantRatio: hueRatio[domBin],
+    sat: satSum / n,
+    val: valSum / n,
+    contrast: Math.sqrt(Math.max(0, lumSq / n - lumMean * lumMean)),
+    edge: edgeN ? (edgeSum / edgeN) / 255 : 0,
+    whiteRatio: white / n,
+    blackRatio: black / n,
+    colorfulRatio: colorful / n,
+    entropy: clamp(entropy / 6, 0, 1),
+    avg: [Math.round(rSum / n), Math.round(gSum / n), Math.round(bSum / n)],
+  };
+}
+
+/* 同じアイコンなら（同じ日は）同じステータスになるための指紋。
+   8x8に縮めて色を粗く丸めるので、スクショを撮り直してもほぼ同じになる。
+   通知バッジは右上の色が変わるので指紋も変わる（仕様として許容）。 */
+function signatureFromPixels(data, w, h) {
+  const G = 8, parts = [];
+  const inset = 0.08;
+  for (let gy = 0; gy < G; gy++) {
+    for (let gx = 0; gx < G; gx++) {
+      const xa = Math.floor(w * (inset + (1 - 2 * inset) * gx / G));
+      const xb = Math.max(xa + 1, Math.floor(w * (inset + (1 - 2 * inset) * (gx + 1) / G)));
+      const ya = Math.floor(h * (inset + (1 - 2 * inset) * gy / G));
+      const yb = Math.max(ya + 1, Math.floor(h * (inset + (1 - 2 * inset) * (gy + 1) / G)));
+      let r = 0, g = 0, b = 0, n = 0;
+      const step = Math.max(1, Math.floor((xb - xa) / 6));
+      for (let y = ya; y < yb; y += step) for (let x = xa; x < xb; x += step) {
+        const i = (y * w + x) * 4; r += data[i]; g += data[i + 1]; b += data[i + 2]; n++;
+      }
+      parts.push(((r / n) >> 5) + ',' + ((g / n) >> 5) + ',' + ((b / n) >> 5));
+    }
+  }
+  return parts.join(';');
+}
+
+/* ---------- 属性と技 ---------- */
+const ELEMENTS = {
+  fire:    { label: '炎タイプ',   colorName: '赤い',   skills: [
+    { name: 'バーニングタップ', desc: '大ダメージ＋やけど', mult: 1.65, burn: 2 },
+    { name: '爆炎プッシュ',     desc: '特大ダメージ',       mult: 1.95, critBonus: 0.08 } ] },
+  gold:    { label: '金タイプ',   colorName: '金色の', skills: [
+    { name: 'ゴールドラッシュ', desc: 'ダメージ＋会心率アップ', mult: 1.45, critBonus: 0.35 },
+    { name: 'きらめきバースト', desc: '大ダメージ',             mult: 1.8 } ] },
+  thunder: { label: '雷タイプ',   colorName: '黄色い', skills: [
+    { name: 'サンダーボルト',   desc: 'ダメージ＋追撃',   mult: 1.3, extraHit: 0.55 },
+    { name: 'フラッシュショック', desc: '大ダメージ',     mult: 1.7, critBonus: 0.15 } ] },
+  nature:  { label: '自然タイプ', colorName: '緑の',   skills: [
+    { name: 'リーフヒーリング', desc: '大きく回復＋毒',   mult: 0.9, heal: 0.2, poison: 3 },
+    { name: 'つるのムチ',       desc: 'ダメージ＋毒',     mult: 1.4, poison: 3 } ] },
+  water:   { label: '水タイプ',   colorName: '青い',   skills: [
+    { name: 'アクアウェーブ',   desc: 'ダメージ＋回復',   mult: 1.4, heal: 0.1 },
+    { name: 'バブルシールド',   desc: 'ダメージ＋バリア', mult: 1.25, shield: 0.22 } ] },
+  ice:     { label: '氷タイプ',   colorName: '水色の', skills: [
+    { name: 'フリーズタップ',   desc: 'ダメージ＋相手の攻撃ダウン', mult: 1.4, atkDown: 3 },
+    { name: 'ブリザード',       desc: '大ダメージ',                 mult: 1.75 } ] },
+  violet:  { label: '幻タイプ',   colorName: '紫の',   skills: [
+    { name: 'ミラージュ',       desc: 'ダメージ＋魅了（相手がたまに失敗）', mult: 1.35, charm: 3 },
+    { name: 'アメジストレイ',   desc: '防御無視ダメージ',                   mult: 1.5, ignoreDef: true } ] },
+  sakura:  { label: '桜タイプ',   colorName: '桃色の', skills: [
+    { name: 'さくらふぶき',     desc: 'ダメージ＋回復',           mult: 1.3, heal: 0.14 },
+    { name: 'ときめきチャーム', desc: 'ダメージ＋魅了',           mult: 1.3, charm: 3, heal: 0.06 } ] },
+  light:   { label: '光タイプ',   colorName: '白い',   skills: [
+    { name: 'ホーリーライト',   desc: 'ダメージ＋大きなバリア', mult: 1.2, shield: 0.3 },
+    { name: 'リカバリービーム', desc: 'ダメージ＋大きく回復',   mult: 1.15, heal: 0.24 } ] },
+  dark:    { label: '闇タイプ',   colorName: '黒い',   skills: [
+    { name: 'シャドウドレイン', desc: '防御無視＋吸収', mult: 1.45, ignoreDef: true, drain: 0.5 },
+    { name: 'ナイトメア',       desc: '特大ダメージ',   mult: 1.9 } ] },
+  iron:    { label: '鉄タイプ',   colorName: '灰色の', skills: [
+    { name: 'アイアンウォール', desc: '防御アップ＋反撃ダメージ', mult: 1.0, defUp: 3, reflect: true },
+    { name: 'ヘビープレス',     desc: '防御の分だけ重い一撃',     mult: 1.25, defStrike: true } ] },
+  rainbow: { label: '虹タイプ',   colorName: '虹色の', skills: [
+    { name: 'レインボーフィーバー', desc: '何が起きるか分からない大技', mult: 1.55, rainbow: true },
+    { name: 'カラフルバースト',     desc: '大ダメージ＋回復＋バリア',   mult: 1.5, heal: 0.1, shield: 0.15 } ] },
+};
+
+function elementFromFeatures(f) {
+  const hueBinsUsed = f.hueRatio.filter(v => v > 0.09).length;
+  if (f.colorfulRatio > 0.42 && hueBinsUsed >= 4 && f.dominantRatio < 0.42) return 'rainbow';
+  if (f.blackRatio > 0.42 || (f.val < 0.3 && f.sat < 0.45)) return 'dark';
+  if (f.whiteRatio > 0.5 || (f.val > 0.86 && f.sat < 0.22)) return 'light';
+  if (f.sat < 0.16) return 'iron';
+  const h = f.dominantHue;
+  if (h < 15 || h >= 345) return 'fire';
+  if (h < 45) return f.val < 0.62 && f.sat < 0.75 ? 'gold' : 'fire';
+  if (h < 75) return 'thunder';
+  if (h < 165) return 'nature';
+  if (h < 195) return f.val > 0.72 ? 'ice' : 'water';
+  if (h < 255) return 'water';
+  if (h < 300) return 'violet';
+  return 'sakura';
+}
+
+/* 色の特徴＋日付からステータスを決める。
+   土台は色で決まり、日付シードのランダムで少しだけ振れる。
+   同じアイコン・同じ日なら何度やっても同じ。翌日は振れ方が変わる。 */
+function statsFromFeatures(f, signature, dateStr) {
+  const rng = rngFromSeed(signature + '|' + dateStr);
+  const hr = f.hueRatio;
+  const warm = hr[0] + hr[1] + hr[2] + hr[11] * 0.6;
+  const cool = hr[5] + hr[6] + hr[7] + hr[8];
+  const green = hr[3] + hr[4];
+  const hpScore = clamp(0.34 * green + 0.3 * cool + 0.2 * (1 - f.sat) + 0.16 * f.val + 0.12 * f.whiteRatio, 0, 1);
+  const atkScore = clamp(0.42 * warm + 0.3 * f.sat + 0.22 * f.contrast * 2.2 + 0.18 * f.edge * 3, 0, 1);
+  const defScore = clamp(0.34 * cool + 0.3 * (1 - f.sat) + 0.2 * f.blackRatio + 0.16 * (1 - f.contrast * 2), 0, 1);
+  const spdScore = clamp(0.4 * (hr[2] + hr[5]) + 0.3 * f.val + 0.3 * f.contrast * 2.2, 0, 1);
+
+  let hp = 94 + 42 * hpScore + (rng() * 2 - 1) * 11;
+  let atk = 16 + 9.5 * atkScore + (rng() * 2 - 1) * 2.6;
+  let def = 2 + 8.5 * defScore + (rng() * 2 - 1) * 2.4;
+  let spd = 9 + 10 * spdScore + (rng() * 2 - 1) * 2.5;
+  const crit = clamp(0.05 + 0.16 * f.sat + 0.12 * f.entropy + (rng() - 0.5) * 0.05, 0.03, 0.3);
+
+  hp = Math.round(clamp(hp, 76, 168));
+  atk = Math.round(clamp(atk, 11, 30));
+  def = Math.round(clamp(def, 0, 15));
+  spd = Math.round(clamp(spd, 6, 22));
+
+  const element = elementFromFeatures(f);
+  const skill = ELEMENTS[element].skills[Math.floor(rng() * 2) % 2];
+  const power = Math.round(hp * 0.55 + atk * 3.2 + def * 4.2 + spd * 1.1 + crit * 60);
+  return { hp, atk, def, spd, crit, element, skill, power };
+}
+
+function makeFighter(base, dateStr) {
+  const st = statsFromFeatures(base.features, base.signature, dateStr);
+  const el = ELEMENTS[st.element];
+  return Object.assign({}, base, st, {
+    name: base.name || ('No.' + base.no + ' ' + el.colorName + 'アイコン'),
+    typeLabel: el.label,
+    maxHp: st.hp,
+  });
+}
+
+/* ---------- 対戦エンジン（1ターンずつ進む。飛ばし再生でも同じ結果） ---------- */
+class MatchEngine {
+  constructor(a, b, seedStr) {
+    this.rng = rngFromSeed(seedStr);
+    this.sides = [a, b].map(f => ({
+      f, hp: f.maxHp, shield: 0, gauge: 5 + Math.floor(this.rng() * 55),
+      burn: 0, poison: 0, atkDown: 0, defUp: 0, charm: 0,
+    }));
+    this.first = (a.spd === b.spd) ? (this.rng() < 0.5 ? 0 : 1) : (a.spd > b.spd ? 0 : 1);
+    this.turnCount = 0;
+    this.done = false;
+    this.winner = null;
+  }
+  snapshot() {
+    return this.sides.map(s => ({
+      hp: Math.max(0, Math.round(s.hp)), maxHp: s.f.maxHp,
+      shield: Math.round(s.shield), gauge: Math.round(clamp(s.gauge, 0, 100)),
+    }));
+  }
+  damageCalc(atkSide, defSide, mult, ignoreDef, critBonus) {
+    const a = atkSide.f, d = defSide.f;
+    const atkVal = a.atk * (atkSide.atkDown > 0 ? 0.72 : 1);
+    const defVal = ignoreDef ? 0 : d.def + (defSide.defUp > 0 ? 6 : 0);
+    const crit = this.rng() < a.crit + (critBonus || 0);
+    let dmg = atkVal * mult * (0.78 + this.rng() * 0.44) * 100 / (100 + defVal * 6.5);
+    if (crit) dmg *= 1.6;
+    return { dmg: Math.max(1, Math.round(dmg)), crit };
+  }
+  applyDamage(defSide, dmg) {
+    let rest = dmg;
+    if (defSide.shield > 0) {
+      const absorbed = Math.min(defSide.shield, rest);
+      defSide.shield -= absorbed; rest -= absorbed;
+    }
+    defSide.hp -= rest;
+    defSide.gauge = clamp(defSide.gauge + 16, 0, 100);
+    return rest;
+  }
+  /* 1ターン進めてイベントを返す。終わっていたら null。 */
+  nextTurn() {
+    if (this.done) return null;
+    const ai = (this.first + this.turnCount) % 2;
+    const di = 1 - ai;
+    const A = this.sides[ai], D = this.sides[di];
+    this.turnCount++;
+    const ev = {
+      turn: this.turnCount, actor: ai, defender: di, type: 'attack',
+      damage: 0, crit: false, heal: 0, shieldGain: 0, missed: false,
+      dotDamage: 0, skillName: null, notes: [],
+    };
+    // やけど・毒
+    let dot = 0;
+    if (A.burn > 0) { dot += 5; A.burn--; ev.notes.push('やけど'); }
+    if (A.poison > 0) { dot += 4; A.poison--; ev.notes.push('毒'); }
+    if (dot > 0) {
+      A.hp -= dot; ev.dotDamage = dot;
+      if (A.hp <= 0) return this.finish(ev, di);
+    }
+    // 魅了で失敗
+    if (A.charm > 0) {
+      A.charm--;
+      if (this.rng() < 0.38) {
+        ev.missed = true; ev.type = 'miss';
+        A.gauge = clamp(A.gauge + 20, 0, 100);
+        ev.after = this.snapshot();
+        return ev;
+      }
+    }
+    const useSkill = A.gauge >= 100;
+    if (useSkill) {
+      A.gauge = 0;
+      const sk = A.f.skill;
+      ev.type = 'skill'; ev.skillName = sk.name;
+      let mult = sk.mult;
+      const extra = {};
+      if (sk.rainbow) {
+        const roll = this.rng();
+        if (roll < 0.3) { mult = 2.15; ev.notes.push('虹の大爆発'); }
+        else if (roll < 0.55) { extra.heal = 0.18; ev.notes.push('虹の回復'); }
+        else if (roll < 0.8) { extra.shield = 0.25; ev.notes.push('虹のバリア'); }
+        else { extra.burn = 2; extra.poison = 2; ev.notes.push('虹の状態異常'); }
+      }
+      const { dmg, crit } = this.damageCalc(A, D, mult, sk.ignoreDef, sk.critBonus);
+      ev.crit = crit;
+      ev.damage = this.applyDamage(D, dmg);
+      if (sk.defStrike) {
+        const bonus = Math.round(A.f.def * 1.1);
+        ev.damage += this.applyDamage(D, bonus);
+      }
+      if (sk.extraHit && D.hp > 0) {
+        const second = this.damageCalc(A, D, sk.extraHit, false, 0);
+        ev.damage += this.applyDamage(D, second.dmg);
+        ev.notes.push('追撃');
+      }
+      const healRatio = (sk.heal || 0) + (extra.heal || 0);
+      if (healRatio > 0) {
+        const before = A.hp;
+        A.hp = Math.min(A.f.maxHp, A.hp + A.f.maxHp * healRatio);
+        ev.heal = Math.round(A.hp - before);
+      }
+      if (sk.drain) {
+        const before = A.hp;
+        A.hp = Math.min(A.f.maxHp, A.hp + ev.damage * sk.drain);
+        ev.heal += Math.round(A.hp - before);
+      }
+      const shieldRatio = (sk.shield || 0) + (extra.shield || 0);
+      if (shieldRatio > 0) {
+        ev.shieldGain = Math.round(A.f.maxHp * shieldRatio);
+        A.shield += ev.shieldGain;
+      }
+      if (sk.burn || extra.burn) D.burn = Math.max(D.burn, sk.burn || extra.burn);
+      if (sk.poison || extra.poison) D.poison = Math.max(D.poison, sk.poison || extra.poison);
+      if (sk.atkDown) D.atkDown = Math.max(D.atkDown, sk.atkDown);
+      if (sk.charm) D.charm = Math.max(D.charm, sk.charm);
+      if (sk.defUp) A.defUp = Math.max(A.defUp, sk.defUp);
+      if (sk.reflect && D.hp > 0) {
+        const refl = Math.round(4 + A.f.def * 0.9);
+        ev.damage += this.applyDamage(D, refl);
+        ev.notes.push('反撃');
+      }
+    } else {
+      A.gauge = clamp(A.gauge + 36, 0, 100);
+      const dodgeChance = clamp(0.035 + (D.f.spd - A.f.spd) * 0.008, 0.01, 0.12);
+      if (this.rng() < dodgeChance) {
+        ev.missed = true; ev.type = 'dodge';
+        ev.after = this.snapshot();
+        return ev;
+      }
+      const { dmg, crit } = this.damageCalc(A, D, 1, false, 0);
+      ev.crit = crit;
+      ev.damage = this.applyDamage(D, dmg);
+    }
+    if (A.atkDown > 0 && ev.type !== 'skill') A.atkDown--;
+    if (A.defUp > 0) A.defUp--;
+    if (D.hp <= 0) return this.finish(ev, ai);
+    if (this.turnCount >= 80) {
+      // 長引いたら残りHP割合で判定
+      const ra = this.sides[0].hp / this.sides[0].f.maxHp;
+      const rb = this.sides[1].hp / this.sides[1].f.maxHp;
+      ev.notes.push('判定');
+      return this.finish(ev, ra === rb ? ai : (ra > rb ? 0 : 1));
+    }
+    ev.after = this.snapshot();
+    return ev;
+  }
+  finish(ev, winnerIdx) {
+    this.done = true;
+    this.winner = this.sides[winnerIdx].f;
+    this.loser = this.sides[1 - winnerIdx].f;
+    ev.finished = true;
+    ev.winner = winnerIdx;
+    ev.after = this.snapshot();
+    return ev;
+  }
+}
+
+function simulateMatch(a, b, seedStr) {
+  const engine = new MatchEngine(a, b, seedStr);
+  const events = [];
+  let ev;
+  while ((ev = engine.nextTurn()) !== null) events.push(ev);
+  return { winner: engine.winner, loser: engine.loser, events, turns: engine.turnCount };
+}
+
+/* 総合力順のシードでトーナメント表を作る（上位は不戦勝になることがある） */
+function buildBracket(fighters) {
+  const seeded = fighters.slice().sort((x, y) => y.power - x.power || x.no - y.no);
+  let size = 2;
+  while (size < seeded.length) size *= 2;
+  // 標準シード順（1位と最下位が当たる並び）
+  let order = [0, 1];
+  while (order.length < size) {
+    const next = [];
+    const sum = order.length * 2 - 1;
+    order.forEach(s => { next.push(s); next.push(sum - s); });
+    order = next;
+  }
+  const slots = order.map(s => seeded[s] || null);
+  return { slots, size, seeded };
+}
+function roundName(remaining) {
+  if (remaining <= 2) return '決勝';
+  if (remaining <= 4) return '準決勝';
+  if (remaining <= 8) return '準々決勝';
+  return '第' + Math.round(Math.log2(remaining)) + 'ラウンド';
+}
+
+/* ---------- アイコン検出 ----------
+   ホーム画面は「等間隔の格子に角丸四角が並ぶ」ので、
+   格子の候補（列数・アイコン大きさ・間隔・開始位置）を総当たりし、
+   枠の縁に強い色の段差がある格子を選ぶ。ドックは別に探す。 */
+function downsampleImageData(img, targetW) {
+  if (img.width <= targetW + 40) return img;
+  const scale = targetW / img.width;
+  const w = targetW, h = Math.round(img.height * scale);
+  const data = new Uint8ClampedArray(w * h * 4);
+  const block = img.width / w;
+  for (let y = 0; y < h; y++) {
+    const sy0 = Math.floor(y * block), sy1 = Math.max(sy0 + 1, Math.floor((y + 1) * block));
+    for (let x = 0; x < w; x++) {
+      const sx0 = Math.floor(x * block), sx1 = Math.max(sx0 + 1, Math.floor((x + 1) * block));
+      let r = 0, g = 0, b = 0, n = 0;
+      for (let sy = sy0; sy < sy1; sy++) for (let sx = sx0; sx < sx1; sx++) {
+        const i = (sy * img.width + sx) * 4;
+        r += img.data[i]; g += img.data[i + 1]; b += img.data[i + 2]; n++;
+      }
+      const o = (y * w + x) * 4;
+      data[o] = r / n; data[o + 1] = g / n; data[o + 2] = b / n; data[o + 3] = 255;
+    }
+  }
+  return { data, width: w, height: h };
+}
+
+function buildEdgeIntegral(img) {
+  const { data, width: w, height: h } = img;
+  const edge = new Float32Array(w * h);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const i = (y * w + x) * 4;
+      let m = 0;
+      if (x + 1 < w) {
+        const j = i + 4;
+        m = Math.max(m, Math.abs(data[i] - data[j]), Math.abs(data[i + 1] - data[j + 1]), Math.abs(data[i + 2] - data[j + 2]));
+      }
+      if (y + 1 < h) {
+        const j = i + w * 4;
+        m = Math.max(m, Math.abs(data[i] - data[j]), Math.abs(data[i + 1] - data[j + 1]), Math.abs(data[i + 2] - data[j + 2]));
+      }
+      edge[y * w + x] = Math.min(m, 90);
+    }
+  }
+  const integral = new Float64Array((w + 1) * (h + 1));
+  for (let y = 0; y < h; y++) {
+    let rowSum = 0;
+    for (let x = 0; x < w; x++) {
+      rowSum += edge[y * w + x];
+      integral[(y + 1) * (w + 1) + x + 1] = integral[y * (w + 1) + x + 1] + rowSum;
+    }
+  }
+  return { integral, w, h };
+}
+function rectMean(E, xa, ya, xb, yb) {
+  xa = clamp(Math.round(xa), 0, E.w); xb = clamp(Math.round(xb), 0, E.w);
+  ya = clamp(Math.round(ya), 0, E.h); yb = clamp(Math.round(yb), 0, E.h);
+  if (xb <= xa || yb <= ya) return 0;
+  const I = E.integral, W = E.w + 1;
+  const sum = I[yb * W + xb] - I[ya * W + xb] - I[yb * W + xa] + I[ya * W + xa];
+  return sum / ((xb - xa) * (yb - ya));
+}
+
+/* 枠1つ分の「アイコンらしさ」0..1 */
+function borderScoreOf(E, x, y, s) {
+  const t = Math.max(2, s * 0.055);
+  const sides = [
+    rectMean(E, x + s * 0.2, y - t / 2, x + s * 0.8, y + t / 2),
+    rectMean(E, x + s * 0.2, y + s - t / 2, x + s * 0.8, y + s + t / 2),
+    rectMean(E, x - t / 2, y + s * 0.2, x + t / 2, y + s * 0.8),
+    rectMean(E, x + s - t / 2, y + s * 0.2, x + s + t / 2, y + s * 0.8),
+  ].map(v => clamp(v / 38, 0, 1));
+  const mean = sides.reduce((a, b) => a + b, 0) / 4;
+  const min = Math.min.apply(null, sides);
+  // ウィジェットの一部や空き行は2辺だけ強いので、弱い辺がある枠を割り引く
+  return mean * (0.55 + 0.45 * Math.sqrt(mean > 0 ? min / mean : 0));
+}
+function cellScore(E, x, y, s, isDock) {
+  const borderScore = borderScoreOf(E, x, y, s);
+  const inner = rectMean(E, x + s * 0.15, y + s * 0.15, x + s * 0.85, y + s * 0.85);
+  const innerScore = clamp(inner / 17, 0, 1);
+  if (isDock) return 0.84 * borderScore + 0.16 * innerScore;
+  const label = rectMean(E, x + s * 0.16, y + s + 1, x + s * 0.84, y + s * 1.3);
+  const labelScore = clamp(label / 11, 0, 1);
+  return 0.74 * borderScore + 0.12 * innerScore + 0.14 * labelScore;
+}
+
+function gridCells(E, p) {
+  const cells = [];
+  for (let r = 0; r < 9; r++) {
+    const cy = p.cy0 + r * p.py;
+    if (cy + p.s / 2 > E.h * 0.94) break;
+    if (cy - p.s / 2 < E.h * 0.018) continue;
+    for (let c = 0; c < p.cols; c++) {
+      const cx = p.cx0 + c * p.px;
+      const x = cx - p.s / 2, y = cy - p.s / 2;
+      cells.push({ x, y, s: p.s, score: cellScore(E, x, y, p.s, false), dock: false });
+    }
+  }
+  return cells;
+}
+function gridValue(cells) {
+  let v = 0;
+  cells.forEach(c => { v += Math.pow(Math.max(0, c.score - 0.36), 1.15); });
+  return v - cells.length * 0.012;
+}
+
+function searchGrid(E) {
+  const W = E.w, H = E.h;
+  let best = null;
+  const consider = p => {
+    const cells = gridCells(E, p);
+    if (cells.length < p.cols * 2) return;
+    const v = gridValue(cells);
+    if (!best || v > best.value) best = { params: Object.assign({}, p), value: v, cells };
+  };
+  [4, 5].forEach(cols => {
+    const sBase = W * (cols === 4 ? 0.16 : 0.135);
+    for (let s = sBase * 0.84; s <= sBase * 1.18; s += W * 0.008) {
+      for (let px = W / cols * 0.96; px <= W / cols * 1.02; px += W * 0.008) {
+        for (let off = -W * 0.02; off <= W * 0.02; off += W * 0.01) {
+          const cx0 = (W - (cols - 1) * px) / 2 + off;
+          for (let py = px * 1.1; py <= px * 1.52; py += W * 0.02) {
+            for (let cy0 = H * 0.075; cy0 <= H * 0.235; cy0 += Math.max(4, H * 0.0075)) {
+              consider({ cols, s, px, cx0, py, cy0 });
+            }
+          }
+        }
+      }
+    }
+  });
+  // 粗い探索の周りを2回細かく探す
+  let stepS = W * 0.008, stepPx = W * 0.008, stepOff = W * 0.01, stepPy = W * 0.02, stepCy = Math.max(4, H * 0.0075);
+  for (let round = 0; round < 2 && best; round++) {
+    const b = best.params;
+    const cxBase = (W - (b.cols - 1) * b.px) / 2;
+    const offBase = b.cx0 - cxBase;
+    stepS /= 3; stepPx /= 3; stepOff /= 3; stepPy /= 3; stepCy /= 3;
+    for (let ds = -3; ds <= 3; ds++) for (let dpx = -3; dpx <= 3; dpx++)
+      for (let doff = -3; doff <= 3; doff++) for (let dpy = -3; dpy <= 3; dpy++)
+        for (let dcy = -3; dcy <= 3; dcy++) {
+          const px = b.px + dpx * stepPx;
+          consider({
+            cols: b.cols,
+            s: b.s + ds * stepS,
+            px,
+            cx0: (W - (b.cols - 1) * px) / 2 + offBase + doff * stepOff,
+            py: b.py + dpy * stepPy,
+            cy0: b.cy0 + dcy * stepCy,
+          });
+        }
+  }
+  return best;
+}
+
+function detectIcons(imageData) {
+  const origW = imageData.width, origH = imageData.height;
+  const img = downsampleImageData(imageData, 360);
+  const E = buildEdgeIntegral(img);
+  const aspect = origH / origW;
+  const best = searchGrid(E);
+  if (!best) return { ok: false, reason: 'grid', boxes: [], width: origW, height: origH };
+  const p = best.params;
+  let cells = best.cells.slice();
+
+  // ドック（下部の列）を別に探す
+  let dockBest = null;
+  for (let cy = E.h * 0.855; cy <= E.h * 0.97; cy += 2) {
+    const dockCells = [];
+    for (let c = 0; c < p.cols; c++) {
+      const cx = p.cx0 + c * p.px;
+      const x = cx - p.s / 2, y = cy - p.s / 2;
+      dockCells.push({ x, y, s: p.s, score: cellScore(E, x, y, p.s, true), dock: true });
+    }
+    const v = gridValue(dockCells);
+    if (!dockBest || v > dockBest.value) dockBest = { value: v, cells: dockCells };
+  }
+  if (dockBest && dockBest.value > 0.12) {
+    const dockCy = dockBest.cells[0].y + dockBest.cells[0].s / 2;
+    const overlap = cells.filter(c => Math.abs((c.y + c.s / 2) - dockCy) < p.s * 0.9);
+    if (!overlap.length || dockBest.value > gridValue(overlap)) {
+      cells = cells.filter(c => overlap.indexOf(c) < 0).concat(dockBest.cells);
+    }
+  }
+
+  // 枠ごとに数pxだけ位置・大きさを寄せて、切り抜きを正確にする
+  cells.forEach(cell => {
+    if (cell.score < 0.3) return;
+    let bx = cell.x, by = cell.y, bs = cell.s;
+    let bObj = cell.score * 0.6 + borderScoreOf(E, cell.x, cell.y, cell.s) * 0.4;
+    for (let dy = -4; dy <= 4; dy += 2) for (let dx = -4; dx <= 4; dx += 2) for (let ds = -3; ds <= 6; ds += 1.5) {
+      const nx = cell.x + dx - ds / 2, ny = cell.y + dy - ds / 2, ns = cell.s + ds;
+      const obj = cellScore(E, nx, ny, ns, cell.dock) * 0.6 + borderScoreOf(E, nx, ny, ns) * 0.4 - Math.abs(ds) * 0.01 - (Math.abs(dx) + Math.abs(dy)) * 0.004;
+      if (obj > bObj) { bObj = obj; bx = nx; by = ny; bs = ns; }
+    }
+    cell.x = bx; cell.y = by; cell.s = bs;
+    cell.score = cellScore(E, bx, by, bs, cell.dock);
+  });
+
+  const scale = origW / img.width;
+  const boxes = cells
+    .filter(c => c.score >= 0.3)
+    .sort((a, b) => (Math.round(a.y / (a.s * 0.7)) - Math.round(b.y / (b.s * 0.7))) || (a.x - b.x))
+    .map(c => ({
+      x: c.x * scale, y: c.y * scale, s: c.s * scale,
+      score: c.score, dock: c.dock,
+      included: c.score >= 0.42 && !(c.s > p.s * 1.14 && c.score < 0.65),
+    }));
+  const included = boxes.filter(b => b.included);
+  const meanScore = included.length ? included.reduce((a, b) => a + b.score, 0) / included.length : 0;
+  let ok = true, reason = null;
+  if (aspect < 1.32) { ok = false; reason = 'aspect'; }
+  else if (included.length < 2) { ok = false; reason = 'few'; }
+  else if (meanScore < 0.48 && included.length < 6) { ok = false; reason = 'weak'; }
+  return {
+    ok, reason, boxes, width: origW, height: origH,
+    count: included.length, meanScore,
+    grid: { cols: p.cols, iconSize: p.s * scale },
+  };
+}
+
+if (typeof module !== 'undefined' && module.exports) {
+  module.exports = {
+    clamp, hashString, rngFromSeed, todayString, analyzeIconPixels,
+    signatureFromPixels, elementFromFeatures, statsFromFeatures, makeFighter,
+    MatchEngine, simulateMatch, buildBracket, roundName, detectIcons,
+    downsampleImageData, ELEMENTS,
+  };
+}
+
+/* ---------- ここから画面（ブラウザだけ） ---------- */
+if (typeof document !== 'undefined') {
+  const $ = id => document.getElementById(id);
+  const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  const dateStr = todayString();
+  const state = {
+    source: null, sourceW: 0, sourceH: 0, boxes: [], addMode: false,
+    speed: 1, paused: false, skipMatch: false, skipAll: false,
+    runId: 0, soundOn: false, audio: null, champion: null, wins: {},
+  };
+
+  const d = new Date();
+  $('dateBadge').textContent = '📅 ' + d.getFullYear() + '年' + (d.getMonth() + 1) + '月' + d.getDate() +
+    '日のステータス（同じ日は同じ・翌日は変わるよ）';
+
+  function cropDataUrl(box, padRatio, outSize) {
+    const pad = box.s * padRatio;
+    const c = document.createElement('canvas');
+    c.width = c.height = outSize;
+    const ctx = c.getContext('2d');
+    ctx.drawImage(state.source,
+      box.x - pad, box.y - pad, box.s + pad * 2, box.s + pad * 2,
+      0, 0, outSize, outSize);
+    return c;
+  }
+  function buildFighter(box) {
+    const exact = cropDataUrl(box, 0, 160);
+    const data = exact.getContext('2d').getImageData(0, 0, 160, 160).data;
+    const features = analyzeIconPixels(data, 160, 160);
+    const signature = signatureFromPixels(data, 160, 160);
+    const fighter = makeFighter({ no: box.no, features, signature }, dateStr);
+    fighter.img = cropDataUrl(box, 0.045, 240).toDataURL('image/png');
+    fighter.id = 'f' + box.no + '-' + hashString(signature).toString(36);
+    return fighter;
+  }
+  function rebuildFighters() {
+    state.boxes.sort((a, b) =>
+      (Math.round(a.y / (a.s * 0.7)) - Math.round(b.y / (b.s * 0.7))) || (a.x - b.x));
+    state.boxes.forEach((box, i) => { box.no = i + 1; box.fighter = buildFighter(box); });
+  }
+
+  function showUploadError(html) {
+    $('uploadMsg').innerHTML = '<div class="alert error">' + html + '</div>';
+  }
+
+  function processSource(source, w, h, isDemo) {
+    state.runId++;
+    state.source = source; state.sourceW = w; state.sourceH = h;
+    $('uploadMsg').innerHTML = '<div class="alert ok">アイコンを探してるよ…（画像はこの端末の中だけで解析してるよ）</div>';
+    $('confirmCard').classList.add('hidden');
+    $('battleCard').classList.add('hidden');
+    $('champCard').classList.add('hidden');
+    setTimeout(() => {
+      const c = document.createElement('canvas');
+      c.width = w; c.height = h;
+      const ctx = c.getContext('2d');
+      ctx.drawImage(source, 0, 0);
+      let imgData;
+      try { imgData = ctx.getImageData(0, 0, w, h); }
+      catch (e) {
+        showUploadError('この画像は読み取れなかったよ。別のスクショを選んでね。');
+        return;
+      }
+      const res = detectIcons(imgData);
+      state.boxes = res.boxes.map(b => Object.assign({}, b));
+      if (!res.ok && state.boxes.filter(b => b.included).length < 2) {
+        const why = res.reason === 'aspect'
+          ? '縦長のスマホ画面のスクショじゃないみたい。'
+          : 'アイコンがうまく見つからなかったよ。';
+        showUploadError('<b>認識できなかったので、画像を選び直してね。</b><br>' + why +
+          '<br>ホーム画面をそのまま切り取らずに撮ったスクショだと見つけやすいよ。' +
+          'ウィジェットや写真の壁紙が多い画面は苦手なことがあるよ。');
+        $('uploadCard').scrollIntoView({ behavior: 'smooth' });
+        return;
+      }
+      $('uploadMsg').innerHTML = '';
+      rebuildFighters();
+      renderConfirm(res, isDemo);
+    }, 60);
+  }
+
+  function renderConfirm(res, isDemo) {
+    const included = state.boxes.filter(b => b.included);
+    $('confirmText').innerHTML =
+      (isDemo ? 'サンプルのホーム画面だよ。' : '') +
+      '<b>' + included.length + '個</b>のアイコンを見つけたよ。' +
+      '色から決めた今日のステータスが下に出てるよ。違うものが混ざってたら枠をタップして外してね。';
+    $('confirmMsg').innerHTML = (!res.ok)
+      ? '<div class="alert warn">見つけ方が少し不安な画面だよ。枠が合ってるか確認して、' +
+        '合ってなければ「別の画像を選ぶ」で選び直してね。枠の追加・除外でも直せるよ。</div>'
+      : '';
+    // プレビュー（縮小版）
+    const pw = Math.min(720, state.sourceW);
+    const pc = document.createElement('canvas');
+    pc.width = pw; pc.height = Math.round(state.sourceH * pw / state.sourceW);
+    pc.getContext('2d').drawImage(state.source, 0, 0, pc.width, pc.height);
+    $('previewImg').src = pc.toDataURL('image/jpeg', 0.88);
+    renderBoxes();
+    renderRoster();
+    $('confirmCard').classList.remove('hidden');
+    $('confirmCard').scrollIntoView({ behavior: 'smooth' });
+  }
+
+  function renderBoxes() {
+    const layer = $('boxLayer');
+    layer.innerHTML = '';
+    state.boxes.forEach(box => {
+      const el = document.createElement('button');
+      el.type = 'button';
+      el.className = 'box' + (box.included ? '' : ' off') + (box.included && box.score < 0.56 ? ' low' : '');
+      el.style.left = (box.x / state.sourceW * 100) + '%';
+      el.style.top = (box.y / state.sourceH * 100) + '%';
+      el.style.width = (box.s / state.sourceW * 100) + '%';
+      el.style.height = (box.s / state.sourceH * 100) + '%';
+      el.innerHTML = '<span class="num">' + box.no + '</span>';
+      el.setAttribute('aria-label', box.fighter.name + (box.included ? 'を除外' : 'を参加させる'));
+      el.addEventListener('click', ev => {
+        ev.stopPropagation();
+        box.included = !box.included;
+        renderBoxes(); renderRoster();
+      });
+      layer.appendChild(el);
+    });
+    const n = state.boxes.filter(b => b.included).length;
+    $('startBtn').disabled = n < 2;
+    $('startBtn').textContent = n < 2 ? '2個以上選んでね' : n + '個でトーナメント開始';
+  }
+
+  function statLines(f) {
+    const line = (label, val, max, cls) =>
+      '<div class="statline"><span>' + label + '</span><span class="bar ' + cls + '"><i style="width:' +
+      clamp(val / max * 100, 3, 100) + '%"></i></span><span>' + val + '</span></div>';
+    return line('HP', f.hp, 170, '') + line('攻撃', f.atk, 30, 'atk') + line('防御', f.def, 15, 'def');
+  }
+  function renderRoster() {
+    const roster = $('roster');
+    roster.innerHTML = '';
+    state.boxes.forEach(box => {
+      const f = box.fighter;
+      const el = document.createElement('button');
+      el.type = 'button';
+      el.className = 'fightercard' + (box.included ? '' : ' off');
+      el.innerHTML =
+        '<div class="top"><img class="icon" src="' + f.img + '" alt="">' +
+        '<div><div class="name">' + esc(f.name) + '</div>' +
+        '<div class="type">' + esc(f.typeLabel) + (box.dock ? '・ドック' : '') + '</div></div></div>' +
+        statLines(f) +
+        '<div class="skill">技：<b>' + esc(f.skill.name) + '</b><br>' + esc(f.skill.desc) + '</div>' +
+        '<div class="power">総合力 ' + f.power + (box.included ? '' : '（除外中）') + '</div>';
+      el.addEventListener('click', () => {
+        box.included = !box.included;
+        renderBoxes(); renderRoster();
+      });
+      roster.appendChild(el);
+    });
+  }
+
+  /* --- 画像の受け取り --- */
+  function loadFile(file) {
+    if (!file) return;
+    if (!/^image\//.test(file.type)) {
+      showUploadError('画像ファイルじゃないみたい。ホーム画面のスクショを選んでね。');
+      return;
+    }
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => { processSource(img, img.naturalWidth, img.naturalHeight, false); };
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+      showUploadError('この画像は開けなかったよ。別のスクショを選んでね。（HEIC形式は開けないことがあるよ）');
+    };
+    img.src = url;
+  }
+  $('pickBtn').addEventListener('click', () => $('fileInput').click());
+  $('reselectBtn').addEventListener('click', () => $('fileInput').click());
+  $('fileInput').addEventListener('change', e => { loadFile(e.target.files[0]); e.target.value = ''; });
+  const drop = $('drop');
+  ['dragenter', 'dragover'].forEach(ev => drop.addEventListener(ev, e => { e.preventDefault(); drop.classList.add('drag'); }));
+  ['dragleave', 'drop'].forEach(ev => drop.addEventListener(ev, e => { e.preventDefault(); drop.classList.remove('drag'); }));
+  drop.addEventListener('drop', e => loadFile(e.dataTransfer.files && e.dataTransfer.files[0]));
+  document.addEventListener('paste', e => {
+    const item = Array.from(e.clipboardData ? e.clipboardData.items : []).find(i => /^image\//.test(i.type));
+    if (item) loadFile(item.getAsFile());
+  });
+
+  $('addModeBtn').addEventListener('click', () => {
+    state.addMode = !state.addMode;
+    $('addModeBtn').classList.toggle('on', state.addMode);
+    $('addModeBtn').textContent = state.addMode ? '追加モード中（画面をタップ）' : '枠を追加する';
+  });
+  $('previewWrap').addEventListener('click', e => {
+    if (!state.addMode) return;
+    const rect = $('previewWrap').getBoundingClientRect();
+    const cx = (e.clientX - rect.left) / rect.width * state.sourceW;
+    const cy = (e.clientY - rect.top) / rect.height * state.sourceH;
+    const sizes = state.boxes.map(b => b.s).sort((a, b) => a - b);
+    const s = sizes.length ? sizes[Math.floor(sizes.length / 2)] : state.sourceW * 0.16;
+    if (state.boxes.some(b => Math.hypot(b.x + b.s / 2 - cx, b.y + b.s / 2 - cy) < s * 0.6)) return;
+    state.boxes.push({
+      x: clamp(cx - s / 2, 0, state.sourceW - s), y: clamp(cy - s / 2, 0, state.sourceH - s),
+      s, score: 1, dock: false, included: true,
+    });
+    rebuildFighters(); renderBoxes(); renderRoster();
+  });
+
+  /* --- サンプル生成 --- */
+  function makeDemoCanvas() {
+    const W = 1125, H = 2436;
+    const c = document.createElement('canvas'); c.width = W; c.height = H;
+    const x = c.getContext('2d');
+    const grad = x.createLinearGradient(0, 0, 0, H);
+    grad.addColorStop(0, '#1b2456'); grad.addColorStop(1, '#4a1e63');
+    x.fillStyle = grad; x.fillRect(0, 0, W, H);
+    for (let i = 0; i < 40; i++) {
+      x.fillStyle = 'rgba(140,180,255,0.10)';
+      x.beginPath();
+      x.arc(Math.random() * W, Math.random() * H, 40 + Math.random() * 160, 0, 7);
+      x.fill();
+    }
+    x.fillStyle = '#fff'; x.font = 'bold 46px sans-serif';
+    x.fillText('9:41', 70, 100);
+    const apps = [
+      ['#2ecc71', '💬', 'トーク'], ['#3498db', '🌐', 'ブラウザ'], ['#e74c3c', '▶️', '動画'], ['#f1c40f', '📝', 'メモ'],
+      ['#9b59b6', '🎵', '音楽'], ['#1abc9c', '🗺️', '地図'], ['#e67e22', '🛒', '買い物'], ['#34495e', '⚙️', '設定'],
+      ['#ffffff', '📷', '写真'], ['#16161e', '🎮', 'ゲーム'], ['#ff69b4', '🌸', '花'], ['#00bfff', '☁️', '天気'],
+      ['#7cfc00', '🏃', '運動'], ['#ffd700', '⭐', 'お気に入り'], ['#8a2be2', '🔮', '占い'], ['#ff4500', '🔥', '炎'],
+      ['#008080', '📚', '本'], ['#dc143c', '❤️', '健康'], ['#4169e1', '✈️', '旅行'], ['#228b22', '🌿', '自然'],
+      ['#ff8c00', '🍊', 'みかん'], ['#4b0082', '🌙', '睡眠'], ['#00ced1', '💧', '水'], ['#c71585', '🎀', 'リボン'],
+    ];
+    const s = 180, px = 281, py = 302, x0 = 146, y0 = 352;
+    const rr = (a, b, w, h, r) => {
+      x.beginPath();
+      x.moveTo(a + r, b); x.arcTo(a + w, b, a + w, b + h, r); x.arcTo(a + w, b + h, a, b + h, r);
+      x.arcTo(a, b + h, a, b, r); x.arcTo(a, b, a + w, b, r); x.closePath();
+    };
+    apps.forEach((app, i) => {
+      const cx = x0 + (i % 4) * px, cy = y0 + Math.floor(i / 4) * py;
+      x.fillStyle = app[0]; rr(cx - s / 2, cy - s / 2, s, s, 44); x.fill();
+      x.font = '92px sans-serif'; x.textAlign = 'center'; x.textBaseline = 'middle';
+      x.fillText(app[1], cx, cy + 6);
+      x.fillStyle = '#fff'; x.font = '34px sans-serif';
+      x.fillText(app[2], cx, cy + s / 2 + 34);
+      if (i === 0 || i === 9) {
+        x.fillStyle = '#ff2837'; x.beginPath();
+        x.arc(cx + s / 2 - 8, cy - s / 2 + 8, 30, 0, 7); x.fill();
+        x.fillStyle = '#fff'; x.font = 'bold 36px sans-serif';
+        x.fillText('3', cx + s / 2 - 8, cy - s / 2 + 10);
+      }
+    });
+    x.fillStyle = 'rgba(255,255,255,0.22)'; rr(26, 2096, W - 52, 284, 64); x.fill();
+    [['#2ecc71', '📞'], ['#3498db', '✉️'], ['#e74c3c', '🧭'], ['#f39c12', '⏰']].forEach((app, i) => {
+      const cx = x0 + i * px, cy = 2238;
+      x.fillStyle = app[0]; rr(cx - s / 2, cy - s / 2, s, s, 44); x.fill();
+      x.font = '92px sans-serif'; x.textAlign = 'center'; x.textBaseline = 'middle';
+      x.fillText(app[1], cx, cy + 6);
+    });
+    return c;
+  }
+  $('demoBtn').addEventListener('click', () => {
+    const c = makeDemoCanvas();
+    processSource(c, c.width, c.height, true);
+  });
+
+  /* --- 音 --- */
+  function beep(freq, dur, type) {
+    if (!state.soundOn || !state.audio) return;
+    const t = state.audio.currentTime;
+    const o = state.audio.createOscillator(), g = state.audio.createGain();
+    o.type = type || 'square'; o.frequency.value = freq;
+    g.gain.setValueAtTime(0.06, t);
+    g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+    o.connect(g).connect(state.audio.destination);
+    o.start(t); o.stop(t + dur);
+  }
+  $('soundBtn').addEventListener('click', () => {
+    state.soundOn = !state.soundOn;
+    if (state.soundOn && !state.audio) {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (AC) state.audio = new AC();
+    }
+    if (state.audio && state.audio.state === 'suspended') state.audio.resume();
+    $('soundBtn').textContent = state.soundOn ? '音 オン' : '音 オフ';
+    $('soundBtn').classList.toggle('on', state.soundOn);
+    beep(880, 0.12, 'sine');
+  });
+
+  /* --- トーナメント再生 --- */
+  function sideHtml(f, side) {
+    return '<img class="icon" src="' + f.img + '" alt="">' +
+      '<div class="name">' + esc(f.name) + '</div>' +
+      '<div class="type">' + esc(f.typeLabel) + '・総合力' + f.power + '</div>' +
+      '<div class="hpwrap"><div class="hpbar" id="hpbar-' + side + '"><i style="width:100%"></i></div>' +
+      '<div class="hptext"><span>HP</span><span id="hptext-' + side + '">' + f.maxHp + ' / ' + f.maxHp + '</span></div>' +
+      '<div class="gaugebar"><i id="gauge-' + side + '" style="width:20%"></i></div>' +
+      '<div class="hptext"><span>技ゲージ</span><span>攻' + f.atk + ' 防' + f.def + '</span></div></div>';
+  }
+  function updateSide(side, snap) {
+    const bar = $('hpbar-' + side);
+    if (!bar) return;
+    const ratio = snap.hp / snap.maxHp;
+    bar.querySelector('i').style.width = clamp(ratio * 100, 0, 100) + '%';
+    bar.classList.toggle('low', ratio < 0.32);
+    $('hptext-' + side).textContent = snap.hp + ' / ' + snap.maxHp +
+      (snap.shield > 0 ? '（バリア' + snap.shield + '）' : '');
+    $('gauge-' + side).style.width = snap.gauge + '%';
+  }
+  function floatText(sideEl, text, cls) {
+    const el = document.createElement('div');
+    el.className = 'floatnum ' + (cls || '');
+    el.textContent = text;
+    sideEl.appendChild(el);
+    setTimeout(() => el.remove(), 1050);
+  }
+  function addLog(html) {
+    const log = $('log');
+    const div = document.createElement('div');
+    div.innerHTML = html;
+    log.appendChild(div);
+    log.scrollTop = log.scrollHeight;
+  }
+  function eventLog(ev, a, b) {
+    const atk = ev.actor === 0 ? a : b, def = ev.actor === 0 ? b : a;
+    let s = '';
+    if (ev.dotDamage) s += '<b>' + esc(atk.name) + '</b>は' + ev.notes.filter(n => n === 'やけど' || n === '毒').join('・') +
+      'で' + ev.dotDamage + 'ダメージ。';
+    if (ev.type === 'miss') return s + '<b>' + esc(atk.name) + '</b>は魅了されて動けない！';
+    if (ev.type === 'dodge') return s + '<b>' + esc(def.name) + '</b>は攻撃をかわした！';
+    if (ev.type === 'skill') s += '✨<b>' + esc(atk.name) + '</b>の技「<b>' + esc(ev.skillName) + '</b>」！';
+    else s += '<b>' + esc(atk.name) + '</b>の攻撃！';
+    if (ev.crit) s += '会心の一撃！';
+    s += '<b>' + esc(def.name) + '</b>に' + ev.damage + 'ダメージ。';
+    const extra = ev.notes.filter(n => n !== 'やけど' && n !== '毒');
+    if (extra.length) s += '（' + extra.join('・') + '）';
+    if (ev.heal) s += 'HPが' + ev.heal + '回復。';
+    if (ev.shieldGain) s += 'バリア' + ev.shieldGain + 'を張った。';
+    return s;
+  }
+
+  async function waitWhilePaused(runId) {
+    while (state.paused && runId === state.runId && !state.skipAll && !state.skipMatch) await sleep(120);
+  }
+
+  async function playMatch(a, b, runId) {
+    const engine = new MatchEngine(a, b, dateStr + '|' + a.signature + '|' + b.signature);
+    $('sideL').innerHTML = sideHtml(a, 'L');
+    $('sideR').innerHTML = sideHtml(b, 'R');
+    $('sideL').className = 'side'; $('sideR').className = 'side';
+    const snap0 = engine.snapshot();
+    updateSide('L', snap0[0]); updateSide('R', snap0[1]);
+    $('skillBanner').textContent = '';
+    addLog('⚔️ <b>' + esc(a.name) + '</b>（' + esc(a.typeLabel) + '） vs <b>' + esc(b.name) + '</b>（' + esc(b.typeLabel) + '）');
+    const sides = [$('sideL'), $('sideR')];
+    let ev;
+    while ((ev = engine.nextTurn()) !== null) {
+      if (runId !== state.runId) return null;
+      if (state.skipAll || state.skipMatch) {
+        // 残りを一気に計算（結果は通常再生と同じ）
+        let last = ev;
+        while (!last.finished) { const n = engine.nextTurn(); if (!n) break; last = n; }
+        updateSide('L', last.after[0]); updateSide('R', last.after[1]);
+        sides[last.winner].classList.remove('down');
+        sides[1 - last.winner].classList.add('down');
+        addLog('🏆 <b>' + esc(engine.winner.name) + '</b>の勝ち！（' + engine.turnCount + 'ターン）');
+        state.skipMatch = false;
+        return engine.winner;
+      }
+      await waitWhilePaused(runId);
+      if (runId !== state.runId) return null;
+      const atkEl = sides[ev.actor], defEl = sides[ev.defender];
+      $('skillBanner').textContent = ev.type === 'skill' ? '✨ ' + ev.skillName + ' ✨' : '';
+      atkEl.classList.remove('lunge-r', 'lunge-l');
+      void atkEl.offsetWidth;
+      atkEl.classList.add(ev.actor === 0 ? 'lunge-r' : 'lunge-l');
+      await sleep((ev.type === 'skill' ? 430 : 300) / state.speed);
+      if (runId !== state.runId) return null;
+      if (ev.damage > 0) {
+        defEl.classList.remove('hit'); void defEl.offsetWidth; defEl.classList.add('hit');
+        floatText(defEl, '-' + ev.damage + (ev.crit ? ' 会心!' : ''), '');
+        beep(ev.type === 'skill' ? 220 : 330, 0.14, 'square');
+      }
+      if (ev.missed) floatText(defEl, ev.type === 'dodge' ? 'かわした!' : '動けない…', 'skill');
+      if (ev.heal > 0) { floatText(atkEl, '+' + ev.heal, 'heal'); atkEl.classList.add('healglow'); }
+      if (ev.dotDamage) floatText(atkEl, '-' + ev.dotDamage, '');
+      updateSide('L', ev.after[0]); updateSide('R', ev.after[1]);
+      addLog(eventLog(ev, a, b));
+      if (ev.finished) {
+        sides[1 - ev.winner].classList.add('down');
+        $('skillBanner').textContent = '🏆 ' + engine.winner.name + ' の勝ち！';
+        addLog('🏆 <b>' + esc(engine.winner.name) + '</b>の勝ち！');
+        beep(660, 0.16, 'sine'); setTimeout(() => beep(880, 0.2, 'sine'), 140);
+        await sleep(950 / state.speed);
+        return engine.winner;
+      }
+      await sleep(430 / state.speed);
+    }
+    return engine.winner;
+  }
+
+  function renderAlive(fighters, aliveIds) {
+    $('aliveList').innerHTML = fighters.map(f =>
+      '<span class="' + (aliveIds.has(f.id) ? '' : 'out') + '"><img src="' + f.img + '" alt="">' +
+      esc(f.name.replace(/^No\.\d+ /, '')) + '</span>').join('');
+  }
+
+  async function runTournament() {
+    const fighters = state.boxes.filter(b => b.included).map(b => b.fighter);
+    if (fighters.length < 2) return;
+    const runId = ++state.runId;
+    state.paused = false; state.skipMatch = false; state.skipAll = false;
+    $('pauseBtn').textContent = '一時停止';
+    state.wins = {};
+    fighters.forEach(f => { state.wins[f.id] = []; });
+    const aliveIds = new Set(fighters.map(f => f.id));
+    let slots = buildBracket(fighters).slots;
+    const totalMatches = fighters.length - 1;
+    let played = 0, roundIdx = 1;
+    $('champCard').classList.add('hidden');
+    $('battleCard').classList.remove('hidden');
+    $('log').innerHTML = ''; $('results').innerHTML = '';
+    renderAlive(fighters, aliveIds);
+    $('battleCard').scrollIntoView({ behavior: 'smooth' });
+    addLog('🎉 ' + fighters.length + '個のアイコンでトーナメント開始！総合力の高い順にシードされるよ。');
+    const resultLines = [];
+    while (slots.length > 1) {
+      const label = slots.length <= 8 ? roundName(slots.length) : roundIdx + '回戦';
+      const next = [];
+      let matchInRound = 0;
+      const pairs = [];
+      for (let i = 0; i < slots.length; i += 2) pairs.push([slots[i], slots[i + 1]]);
+      const realMatches = pairs.filter(p => p[0] && p[1]).length;
+      for (const [a, b] of pairs) {
+        if (runId !== state.runId) return;
+        if (!a || !b) {
+          const w = a || b;
+          next.push(w);
+          resultLines.push(label + '：<b>' + esc(w.name) + '</b> 不戦勝');
+          continue;
+        }
+        matchInRound++; played++;
+        $('roundLabel').textContent = label + (realMatches > 1 ? '　第' + matchInRound + '試合 / ' + realMatches + '試合' : '');
+        $('matchLabel').textContent = a.name + ' vs ' + b.name;
+        $('progressLine').textContent = '残り' + aliveIds.size + '個 ・ 全' + totalMatches + '試合中 ' + played + '試合目';
+        const winner = await playMatch(a, b, runId);
+        if (!winner || runId !== state.runId) return;
+        const loser = winner === a ? b : a;
+        aliveIds.delete(loser.id);
+        state.wins[winner.id].push(loser);
+        resultLines.push(label + '：<b>' + esc(winner.name) + '</b> ○―● ' + esc(loser.name));
+        $('results').innerHTML = resultLines.map(l => '<div>' + l + '</div>').join('');
+        renderAlive(fighters, aliveIds);
+        next.push(winner);
+        if (!state.skipAll) await sleep(500 / state.speed);
+      }
+      slots = next; roundIdx++;
+    }
+    state.champion = slots[0];
+    showChampion(fighters);
+  }
+
+  function showChampion(fighters) {
+    const f = state.champion;
+    const beaten = state.wins[f.id] || [];
+    const colors = ['#ffd166', '#6ee7ff', '#ff6b81', '#69f0ae', '#c39bff', '#ffffff'];
+    let confetti = '';
+    for (let i = 0; i < 90; i++) {
+      confetti += '<span class="confetti" style="left:' + (Math.random() * 100) + '%;background:' +
+        colors[i % colors.length] + ';animation-duration:' + (2.2 + Math.random() * 2.4) +
+        's;animation-delay:' + (Math.random() * 1.2) + 's"></span>';
+    }
+    $('champCard').innerHTML = confetti +
+      '<div class="trophy">🏆</div>' +
+      '<div class="roundlabel">CHAMPION</div>' +
+      '<img class="icon" src="' + f.img + '" alt="">' +
+      '<h2>' + esc(f.name) + ' 優勝！</h2>' +
+      '<div class="type" style="color:var(--accent2)">' + esc(f.typeLabel) + '・総合力 ' + f.power + '</div>' +
+      '<div style="max-width:340px;margin:14px auto;text-align:left">' + statLines(f) +
+      '<div class="skill">技：<b>' + esc(f.skill.name) + '</b><br>' + esc(f.skill.desc) + '</div></div>' +
+      '<p class="path">' + fighters.length + '個のアイコンの中で今日いちばん強かったのはこの子だよ🎉<br>' +
+      (beaten.length ? '倒した相手：' + beaten.map(x => esc(x.name)).join(' → ') : '') + '</p>' +
+      '<div class="btnrow" style="justify-content:center">' +
+      '<button class="btn primary" id="againBtn" type="button">もう一度見る</button>' +
+      '<button class="btn blue" id="cardBtn" type="button">優勝カードを保存</button>' +
+      '<button class="btn" id="copyBtn" type="button">結果をコピー</button>' +
+      '<button class="btn" id="newImageBtn" type="button">別の画像で遊ぶ</button></div>' +
+      '<p class="muted">今日中にもう一度やっても同じステータス・同じ結果になるよ。明日はステータスが変わるから、また優勝が変わるかも。</p>';
+    $('champCard').classList.remove('hidden');
+    $('champCard').scrollIntoView({ behavior: 'smooth' });
+    beep(523, 0.18, 'sine');
+    setTimeout(() => beep(659, 0.18, 'sine'), 160);
+    setTimeout(() => beep(784, 0.3, 'sine'), 320);
+    $('againBtn').addEventListener('click', runTournament);
+    $('newImageBtn').addEventListener('click', () => {
+      $('uploadCard').scrollIntoView({ behavior: 'smooth' });
+      $('fileInput').click();
+    });
+    $('copyBtn').addEventListener('click', async () => {
+      const text = '🏆 ホーム画面アイコン最強決定戦（' + dateStr + '）\n優勝：' + f.name + '（' + f.typeLabel + '）\n' +
+        'HP' + f.hp + ' 攻撃' + f.atk + ' 防御' + f.def + ' 技「' + f.skill.name + '」総合力' + f.power + '\n' +
+        fighters.length + '個のアイコンの中で1位だったよ！';
+      try {
+        await navigator.clipboard.writeText(text);
+        $('copyBtn').textContent = 'コピーしたよ';
+      } catch (e) {
+        $('copyBtn').textContent = 'コピーできなかった…';
+      }
+    });
+    $('cardBtn').addEventListener('click', () => saveChampionCard(f, fighters.length));
+  }
+
+  function saveChampionCard(f, total) {
+    const c = document.createElement('canvas');
+    c.width = 1080; c.height = 1350;
+    const x = c.getContext('2d');
+    const grad = x.createLinearGradient(0, 0, 0, 1350);
+    grad.addColorStop(0, '#232a5e'); grad.addColorStop(1, '#10142b');
+    x.fillStyle = grad; x.fillRect(0, 0, 1080, 1350);
+    const colors = ['#ffd166', '#6ee7ff', '#ff6b81', '#69f0ae', '#c39bff'];
+    for (let i = 0; i < 130; i++) {
+      x.fillStyle = colors[i % colors.length];
+      x.save();
+      x.translate(Math.random() * 1080, Math.random() * 1350);
+      x.rotate(Math.random() * 3);
+      x.fillRect(-7, -11, 14, 22);
+      x.restore();
+    }
+    x.textAlign = 'center';
+    x.font = '110px sans-serif'; x.fillText('🏆', 540, 190);
+    x.fillStyle = '#6ee7ff'; x.font = 'bold 40px sans-serif';
+    x.fillText('ホーム画面アイコン最強決定戦', 540, 285);
+    x.fillStyle = '#aab2d8'; x.font = '34px sans-serif';
+    x.fillText(dateStr + ' ・ ' + total + '個の中で1位', 540, 345);
+    const img = new Image();
+    img.onload = () => {
+      const s = 430, ix = 540 - s / 2, iy = 400;
+      x.save();
+      x.beginPath();
+      const r = 100;
+      x.moveTo(ix + r, iy); x.arcTo(ix + s, iy, ix + s, iy + s, r); x.arcTo(ix + s, iy + s, ix, iy + s, r);
+      x.arcTo(ix, iy + s, ix, iy, r); x.arcTo(ix, iy, ix + s, iy, r); x.closePath();
+      x.clip(); x.drawImage(img, ix, iy, s, s); x.restore();
+      x.fillStyle = '#ffe9a8'; x.font = 'bold 64px sans-serif';
+      x.fillText(f.name + ' 優勝！', 540, 950);
+      x.fillStyle = '#f4f6ff'; x.font = '42px sans-serif';
+      x.fillText(f.typeLabel + '・総合力 ' + f.power, 540, 1030);
+      x.font = '40px sans-serif';
+      x.fillText('HP ' + f.hp + '　攻撃 ' + f.atk + '　防御 ' + f.def, 540, 1115);
+      x.fillStyle = '#ffd166';
+      x.fillText('技「' + f.skill.name + '」', 540, 1195);
+      const a = document.createElement('a');
+      a.download = 'icon-champion-' + dateStr + '.png';
+      a.href = c.toDataURL('image/png');
+      a.click();
+    };
+    img.src = f.img;
+  }
+
+  $('startBtn').addEventListener('click', runTournament);
+  $('pauseBtn').addEventListener('click', () => {
+    state.paused = !state.paused;
+    $('pauseBtn').textContent = state.paused ? '再開する' : '一時停止';
+  });
+  document.querySelectorAll('.speedBtn').forEach(btn => {
+    btn.addEventListener('click', () => {
+      state.speed = Number(btn.dataset.speed);
+      document.querySelectorAll('.speedBtn').forEach(b => b.classList.toggle('on', b === btn));
+    });
+  });
+  $('skipMatchBtn').addEventListener('click', () => { state.skipMatch = true; state.paused = false; $('pauseBtn').textContent = '一時停止'; });
+  $('skipAllBtn').addEventListener('click', () => { state.skipAll = true; state.paused = false; $('pauseBtn').textContent = '一時停止'; });
+
+  /* 動作確認用：?demo=1 でサンプル自動開始、?selftest=1 で検出結果をtitleに出す */
+  const params = new URLSearchParams(location.search);
+  if (params.has('selftest')) {
+    const c = makeDemoCanvas();
+    const ctx = c.getContext('2d');
+    const res = detectIcons(ctx.getImageData(0, 0, c.width, c.height));
+    document.title = 'SELFTEST ok=' + res.ok + ' count=' + res.count +
+      ' candidates=' + res.boxes.length + ' mean=' + res.meanScore.toFixed(2);
+    const div = document.createElement('div');
+    div.id = 'selftest';
+    div.textContent = document.title;
+    document.body.appendChild(div);
+  } else if (params.has('demo')) {
+    const c = makeDemoCanvas();
+    processSource(c, c.width, c.height, true);
+  }
+}
