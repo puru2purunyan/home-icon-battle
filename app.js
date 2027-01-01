@@ -507,7 +507,7 @@ function cellScore(E, x, y, s, isDock) {
   const inner = rectMean(E, x + s * 0.15, y + s * 0.15, x + s * 0.85, y + s * 0.85);
   const innerScore = clamp(inner / 17, 0, 1);
   if (isDock) return 0.84 * borderScore + 0.16 * innerScore;
-  const label = rectMean(E, x + s * 0.16, y + s + 1, x + s * 0.84, y + s * 1.3);
+  const label = rectMean(E, x + s * 0.16, y + s * 1.05, x + s * 0.84, y + s * 1.34);
   const labelScore = clamp(label / 11, 0, 1);
   return 0.74 * borderScore + 0.12 * innerScore + 0.14 * labelScore;
 }
@@ -536,10 +536,18 @@ function searchGrid(E) {
   const W = E.w, H = E.h;
   let best = null;
   const consider = p => {
+    // 実機であり得ない格子（小さすぎる枠・列数と合わない間隔）は候補から外す
+    const ratio = p.s / p.px;
+    if (ratio < 0.54 || ratio > 0.86) return;
+    if (p.px < W / p.cols * 0.93 || p.px > W / p.cols * 1.05) return;
+    if (p.cols === 4 && (p.s < W * 0.132 || p.s > W * 0.205)) return;
+    if (p.cols === 5 && (p.s < W * 0.104 || p.s > W * 0.168)) return;
+    if (p.py < p.px * 0.96 || p.py > p.px * 1.56) return;
     const cells = gridCells(E, p);
     if (cells.length < p.cols * 2) return;
-    const ratioPenalty = 1 - 0.35 * Math.min(1, Math.abs(p.s / p.px - 0.69) / 0.22);
-    const v = gridValue(cells) * ratioPenalty;
+    const ratioPenalty = 1 - 0.55 * Math.min(1, Math.abs(ratio - 0.68) / 0.18);
+    // 列が多い格子は枠の数で稼げてしまうので、列数で割って比べる
+    const v = gridValue(cells) * ratioPenalty / Math.pow(p.cols / 4, 1.15);
     if (!best || v > best.value) best = { params: Object.assign({}, p), value: v, cells };
   };
   [4, 5].forEach(cols => {
@@ -548,7 +556,7 @@ function searchGrid(E) {
       for (let px = W / cols * 0.96; px <= W / cols * 1.02; px += W * 0.01) {
         for (let off = -W * 0.02; off <= W * 0.02; off += W * 0.014) {
           const cx0 = (W - (cols - 1) * px) / 2 + off;
-          for (let py = px * 1.08; py <= px * 1.52; py += W * 0.025) {
+          for (let py = px * 0.99; py <= px * 1.52; py += W * 0.025) {
             for (let cy0 = H * 0.075; cy0 <= H * 0.235; cy0 += Math.max(6, H * 0.014)) {
               consider({ cols, s, px, cx0, py, cy0 });
             }
@@ -556,6 +564,22 @@ function searchGrid(E) {
         }
       }
     }
+  });
+  // 実機の標準的な配置（4列・行間隔は列間隔の約1.04〜1.12倍など）を種として細かく見る
+  [4, 5].forEach(cols => {
+    const px = W / cols;
+    const sRatios = cols === 4 ? [0.15, 0.16, 0.17, 0.18] : [0.125, 0.135, 0.145];
+    const pyRatios = cols === 4 ? [1.02, 1.06, 1.1, 1.16] : [1.35, 1.45, 1.52];
+    sRatios.forEach(sr => pyRatios.forEach(pr => {
+      for (let off = -4; off <= 4; off += 4) {
+        for (let cy0 = H * 0.08; cy0 <= H * 0.21; cy0 += 2) {
+          consider({
+            cols, s: W * sr, px, py: px * pr, cy0,
+            cx0: (W - (cols - 1) * px) / 2 + off,
+          });
+        }
+      }
+    }));
   });
   const refine = () => {
     if (!best) return;
@@ -588,7 +612,7 @@ function searchGrid(E) {
   if (best) {
     const phaseScanY = () => {
       const b = best.params;
-      for (let ds = -9; ds <= 9; ds += 1.5)
+      for (let ds = -6; ds <= 6; ds += 1.5)
         for (let dpy = -6; dpy <= 6; dpy += 1.5)
           for (let dcy = -b.py / 2; dcy <= b.py / 2; dcy += 1) {
             consider({
@@ -599,7 +623,7 @@ function searchGrid(E) {
     };
     const phaseScanX = () => {
       const b = best.params;
-      for (let ds = -6; ds <= 6; ds += 1.5)
+      for (let ds = -4.5; ds <= 4.5; ds += 1.5)
         for (let dcx = -b.px / 2; dcx <= b.px / 2; dcx += 1) {
           consider({
             cols: b.cols, s: b.s + ds, px: b.px, cx0: b.cx0 + dcx,
@@ -608,6 +632,20 @@ function searchGrid(E) {
         }
     };
     phaseScanY(); phaseScanX(); phaseScanY();
+    // 縦横・大きさ・間隔が同時にずれている山も拾う
+    {
+      const b = best.params;
+      for (let ds = -4.5; ds <= 4.5; ds += 4.5)
+        for (let dpx = -3; dpx <= 3; dpx += 3)
+          for (let dpy = -3; dpy <= 3; dpy += 3)
+            for (let dcx = -6; dcx <= 6; dcx += 1.5)
+              for (let dcy = -b.py / 2; dcy <= b.py / 2; dcy += 2) {
+                consider({
+                  cols: b.cols, s: b.s + ds, px: b.px + dpx, cx0: b.cx0 + dcx,
+                  py: b.py + dpy, cy0: b.cy0 + dcy,
+                });
+              }
+    }
     refine();
   }
   return best;
@@ -639,6 +677,34 @@ function detectIcons(imageData) {
     const metric = v + avg * 0.5;
     if (!dockBest || metric > dockBest.metric) dockBest = { value: v, metric, cells: dockCells };
   }
+  // ドック背景の上下の縁が見つかれば、その中心をドックの列とする
+  // （暗いドックではアイコン自体の縁が弱くても背景の帯は見つけやすい）
+  {
+    let bgBest = null;
+    for (let top = E.h * 0.84; top <= E.h * 0.94; top += 1) {
+      const topEdge = rectMean(E, E.w * 0.08, top - 1, E.w * 0.92, top + 1);
+      if (topEdge < 12) continue;
+      for (let bottom = top + E.h * 0.055; bottom <= Math.min(E.h * 0.995, top + E.h * 0.14); bottom += 1) {
+        const bottomEdge = rectMean(E, E.w * 0.08, bottom - 1, E.w * 0.92, bottom + 1);
+        if (bottomEdge < 10) continue;
+        const metric = Math.min(topEdge, bottomEdge) - Math.abs((bottom - top) / E.h - 0.1) * 60;
+        if (!bgBest || metric > bgBest.metric) bgBest = { top, bottom, metric };
+      }
+    }
+    if (bgBest) {
+      const cy = (bgBest.top + bgBest.bottom) / 2;
+      const lastMainCy = Math.max.apply(null, cells.map(c => c.y + c.s / 2));
+      if (cy > lastMainCy + p.py * 0.5) {
+        const dockCells = [];
+        for (let c = 0; c < p.cols; c++) {
+          const cx = p.cx0 + c * p.px;
+          const x = cx - p.s / 2, y = cy - p.s / 2;
+          dockCells.push({ x, y, s: p.s, score: Math.max(0.3, cellScore(E, x, y, p.s, true)), dock: true });
+        }
+        dockBest = { value: 1, metric: 999, cells: dockCells };
+      }
+    }
+  }
   if (dockBest) {
     const dockScores = dockBest.cells.map(c => c.score);
     const dockAvg = dockScores.reduce((a, b) => a + b, 0) / dockScores.length;
@@ -653,6 +719,14 @@ function detectIcons(imageData) {
       }
     }
   }
+
+  cells = cells.slice().sort((a, b) => b.score - a.score).filter((cell, i, arr) =>
+    arr.slice(0, i).every(kept => {
+      const dist = Math.hypot(
+        (cell.x + cell.s / 2) - (kept.x + kept.s / 2),
+        (cell.y + cell.s / 2) - (kept.y + kept.s / 2));
+      return dist >= Math.max(cell.s, kept.s) * 0.78;
+    }));
 
   // 枠ごとに数pxだけ位置・大きさを寄せて、切り抜きを正確にする
   cells.forEach(cell => {
@@ -677,21 +751,23 @@ function detectIcons(imageData) {
       score: c.score, dock: c.dock,
       included: c.score >= 0.42 && !(c.s > p.s * 1.14 && c.score < 0.65),
     }));
-  const rowGroups = {};
-  boxes.forEach(b => {
-    const key = (b.dock ? 'dock' : 'row') + Math.round(b.y / (b.s * 0.7));
-    (rowGroups[key] = rowGroups[key] || []).push(b);
+  const rowGroups = [];
+  boxes.slice().sort((a, b) => (a.y + a.s / 2) - (b.y + b.s / 2)).forEach(b => {
+    const cy = b.y + b.s / 2;
+    let group = rowGroups.find(g => g.dock === !!b.dock && Math.abs(g.cy - cy) < b.s * 0.45);
+    if (!group) { group = { dock: !!b.dock, cy, boxes: [] }; rowGroups.push(group); }
+    group.boxes.push(b);
   });
-  Object.keys(rowGroups).forEach(key => {
-    const group = rowGroups[key];
-    if (group.length < 3) return;
-    const avg = group.reduce((a, b) => a + b.score, 0) / group.length;
-    const min = Math.min.apply(null, group.map(b => b.score));
-    const includedCount = group.filter(b => b.included).length;
-    if (key.indexOf('dock') === 0) {
-      if (avg >= 0.17 && min >= 0.12) group.forEach(b => { if (b.score >= 0.15) b.included = true; });
-    } else if (includedCount >= Math.ceil(group.length / 2)) {
-      group.forEach(b => { if (b.score >= 0.34) b.included = true; });
+  rowGroups.forEach(group => {
+    const groupBoxes = group.boxes;
+    if (groupBoxes.length < 3) return;
+    const avg = groupBoxes.reduce((a, b) => a + b.score, 0) / groupBoxes.length;
+    const min = Math.min.apply(null, groupBoxes.map(b => b.score));
+    const includedCount = groupBoxes.filter(b => b.included).length;
+    if (group.dock) {
+      if (avg >= 0.17 && min >= 0.12) groupBoxes.forEach(b => { if (b.score >= 0.15) b.included = true; });
+    } else if (includedCount >= Math.ceil(groupBoxes.length / 2)) {
+      groupBoxes.forEach(b => { if (b.score >= 0.34) b.included = true; });
     }
   });
   const included = boxes.filter(b => b.included);

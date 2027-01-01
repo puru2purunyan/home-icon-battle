@@ -223,4 +223,55 @@ def ios_dark():
         expected.append([cx, cy, s])
     save(img, "ios_dark", expected)
 
-iphone_dark(); iphone_light_widget(); android5(); no_icons(); few_icons(); ios_dark()
+
+# 7) 実画面風: 黒壁紙・大きい記号・フォルダ・検索ボタン・ドック
+def ios_real():
+    W, H = 1125, 2436
+    img = Image.new("RGB", (W, H), (0, 0, 0))
+    d = ImageDraw.Draw(img)
+    cols = [(255,255,255),(255,140,0),(60,220,120),(120,200,255),(255,90,120),
+            (255,210,60),(180,140,255),(80,230,230),(255,70,70),(90,160,255)]
+    s, px, py = 186, 281, 292
+    x0, y0 = 146, 330
+    expected, idx = [], 0
+    for r in range(6):
+        for c in range(4):
+            cx, cy = x0 + c*px, y0 + r*py
+            if r == 4 and c >= 1:
+                d.rounded_rectangle([cx-s/2, cy-s/2, cx+s/2, cy+s/2], radius=44, fill=(34,34,40))
+                for fy in range(3):
+                    for fx in range(3):
+                        mx, my = cx - 52 + fx*52, cy - 52 + fy*52
+                        d.rounded_rectangle([mx-21, my-21, mx+21, my+21], radius=10,
+                                            fill=cols[(idx + fx + fy*3) % len(cols)])
+            else:
+                bg = [(26,26,30),(26,26,30),(46,204,113),(26,26,30),
+                      (30,110,220),(250,200,40),(26,26,30),(26,26,30)][idx % 8]
+                d.rounded_rectangle([cx-s/2, cy-s/2, cx+s/2, cy+s/2], radius=44, fill=bg)
+                col = cols[idx % len(cols)]
+                if sum(bg) > 430: col = (35,35,45)
+                rr = s * 0.40
+                if idx % 4 == 0:
+                    d.ellipse([cx-rr, cy-rr, cx+rr, cy+rr], fill=col)
+                elif idx % 4 == 1:
+                    d.rounded_rectangle([cx-rr, cy-rr*0.72, cx+rr, cy+rr*0.72], radius=18, fill=col)
+                elif idx % 4 == 2:
+                    d.text((cx, cy), chr(65 + idx % 26), font=font(int(s*0.72)), fill=col, anchor="mm")
+                else:
+                    d.polygon([(cx, cy-rr), (cx+rr, cy+rr*0.8), (cx-rr, cy+rr*0.8)], fill=col)
+            if idx == 14:
+                d.ellipse([cx+s/2-34, cy-s/2-6, cx+s/2+26, cy-s/2+54], fill=(255,40,55))
+                d.text((cx+s/2-4, cy-s/2+24), "1", font=font(38), fill=(255,255,255), anchor="mm")
+            d.text((cx, cy + s/2 + 14), f"App{idx+1}", font=font(34), fill=(255,255,255), anchor="ma")
+            expected.append([cx, cy, s]); idx += 1
+    d.rounded_rectangle([430, 2035, 695, 2115], radius=40, fill=(38,38,44))
+    d.text((562, 2075), "検索", font=font(36), fill=(220,220,230), anchor="mm")
+    d.rounded_rectangle([26, 2150, W-26, 2396], radius=58, fill=(36,36,42))
+    for c in range(4):
+        cx, cy = x0 + c*px, 2273
+        d.rounded_rectangle([cx-s/2, cy-s/2, cx+s/2, cy+s/2], radius=44, fill=(26,26,30))
+        d.ellipse([cx-62, cy-62, cx+62, cy+62], fill=cols[c*2])
+        expected.append([cx, cy, s])
+    save(img, "ios_real", expected)
+
+iphone_dark(); iphone_light_widget(); android5(); no_icons(); few_icons(); ios_dark(); ios_real()
