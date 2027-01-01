@@ -707,12 +707,44 @@ function detectIcons(imageData) {
   };
 }
 
+/* 付けた名前の照合。指紋が完全一致しなくても、通知バッジ程度の違いなら同じアイコンとみなす */
+function signatureDistance(a, b) {
+  const pa = String(a).split(';'), pb = String(b).split(';');
+  if (pa.length !== pb.length) return Infinity;
+  let sum = 0, n = 0;
+  for (let i = 0; i < pa.length; i++) {
+    const ca = pa[i].split(','), cb = pb[i].split(',');
+    for (let k = 0; k < 3; k++) { sum += Math.abs(Number(ca[k]) - Number(cb[k])); n++; }
+  }
+  return n ? sum / n : Infinity;
+}
+function findCustomName(names, signature) {
+  if (!names || !signature) return null;
+  if (names[signature]) return names[signature];
+  let best = null, bestDist = 0.28;
+  Object.keys(names).forEach(sig => {
+    const dist = signatureDistance(sig, signature);
+    if (dist < bestDist) { bestDist = dist; best = names[sig]; }
+  });
+  return best;
+}
+/* 優勝履歴は1日1件。本物のスクショの記録をサンプルで上書きしない */
+function mergeHistoryEntry(entries, entry) {
+  const list = (entries || []).filter(e => e && e.date);
+  const existing = list.find(e => e.date === entry.date);
+  if (existing && !existing.demo && entry.demo) return list;
+  const next = list.filter(e => e.date !== entry.date);
+  next.push(entry);
+  next.sort((a, b) => (a.date < b.date ? 1 : -1));
+  return next.slice(0, 60);
+}
+
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
     clamp, hashString, rngFromSeed, todayString, analyzeIconPixels,
     signatureFromPixels, elementFromFeatures, statsFromFeatures, makeFighter,
     MatchEngine, simulateMatch, buildBracket, roundName, detectIcons, luckElement,
-    downsampleImageData, ELEMENTS, _buildEdgeIntegral: buildEdgeIntegral, _cellScore: cellScore, _borderScoreOf: borderScoreOf, _rectMean: rectMean, _searchGrid: searchGrid,
+    downsampleImageData, ELEMENTS, signatureDistance, findCustomName, mergeHistoryEntry, _buildEdgeIntegral: buildEdgeIntegral, _cellScore: cellScore, _borderScoreOf: borderScoreOf, _rectMean: rectMean, _searchGrid: searchGrid,
   };
 }
 
@@ -725,13 +757,24 @@ if (typeof document !== 'undefined') {
   const state = {
     source: null, sourceW: 0, sourceH: 0, boxes: [], addMode: false,
     speed: 1, paused: false, skipMatch: false, skipAll: false,
-    runId: 0, soundOn: false, audio: null, champion: null, wins: {}, predictId: null, roundFactor: 1,
+    runId: 0, soundOn: false, audio: null, champion: null, wins: {}, predictId: null, roundFactor: 1, isDemo: false,
   };
 
   const d = new Date();
   $('dateBadge').textContent = '📅 ' + d.getFullYear() + '年' + (d.getMonth() + 1) + '月' + d.getDate() +
     '日のステータス（同じ日は同じ・翌日は変わるよ）／今日のラッキーは' +
     ELEMENTS[luckElement(dateStr)].label + '✨';
+
+  function loadJson(key, fallback) {
+    try {
+      const v = JSON.parse(localStorage.getItem(key) || 'null');
+      return v == null ? fallback : v;
+    } catch (e) { return fallback; }
+  }
+  function saveJson(key, value) {
+    try { localStorage.setItem(key, JSON.stringify(value)); return true; }
+    catch (e) { return false; }
+  }
 
   function cropDataUrl(box, padRatio, outSize) {
     const pad = box.s * padRatio;
@@ -748,7 +791,10 @@ if (typeof document !== 'undefined') {
     const data = exact.getContext('2d').getImageData(0, 0, 160, 160).data;
     const features = analyzeIconPixels(data, 160, 160);
     const signature = signatureFromPixels(data, 160, 160);
-    const fighter = makeFighter({ no: box.no, features, signature }, dateStr);
+    const customName = findCustomName(loadJson('iconBattleNames', {}), signature);
+    const fighter = makeFighter({ no: box.no, features, signature, name: customName || undefined }, dateStr);
+    fighter.customName = customName || null;
+    fighter.defaultName = 'No.' + box.no + ' ' + ELEMENTS[fighter.element].colorName + 'アイコン';
     fighter.img = cropDataUrl(box, 0.045, 240).toDataURL('image/png');
     fighter.id = 'f' + box.no + '-' + hashString(signature).toString(36);
     return fighter;
@@ -765,6 +811,7 @@ if (typeof document !== 'undefined') {
 
   function processSource(source, w, h, isDemo) {
     state.runId++;
+    state.isDemo = !!isDemo;
     state.source = source; state.sourceW = w; state.sourceH = h;
     $('uploadMsg').innerHTML = '<div class="alert ok">アイコンを探してるよ…（画像はこの端末の中だけで解析してるよ）</div>';
     $('confirmCard').classList.add('hidden');
@@ -873,19 +920,33 @@ if (typeof document !== 'undefined') {
     roster.innerHTML = '';
     state.boxes.forEach(box => {
       const f = box.fighter;
-      const el = document.createElement('button');
-      el.type = 'button';
+      const el = document.createElement('div');
       el.className = 'fightercard' + (box.included ? '' : ' off');
+      el.setAttribute('role', 'button');
+      el.setAttribute('aria-label', f.name + (box.included ? 'を除外' : 'を参加させる'));
       el.innerHTML =
         '<div class="top"><img class="icon" src="' + f.img + '" alt="">' +
         '<div><div class="name">' + esc(f.name) + '</div>' +
-        '<div class="type">' + esc(f.typeLabel) + (box.dock ? '・ドック' : '') + '</div></div></div>' +
+        '<div class="type">No.' + f.no + '・' + esc(f.typeLabel) + (box.dock ? '・ドック' : '') + '</div></div></div>' +
         statLines(f) +
         '<div class="skill">技：<b>' + esc(f.skill.name) + '</b><br>' + esc(f.skill.desc) + '</div>' +
         '<div class="muted" style="font-size:11.5px;margin-top:7px">' + esc(reasonText(f)) + '</div>' +
-        '<div class="power">総合力 ' + f.power + (f.lucky ? ' ✨ラッキー' : '') + (box.included ? '' : '（除外中）') + '</div>';
+        '<div class="power">総合力 ' + f.power + (f.lucky ? ' ✨ラッキー' : '') + (box.included ? '' : '（除外中）') + '</div>' +
+        '<button class="btn small renamebtn" type="button">✏️ ' + (f.customName ? '名前を変える' : '名前を付ける') + '</button>';
       el.addEventListener('click', () => {
         box.included = !box.included;
+        renderBoxes(); renderRoster();
+      });
+      el.querySelector('.renamebtn').addEventListener('click', ev => {
+        ev.stopPropagation();
+        const input = prompt('このアイコンの名前は？（例：カレンダー、Chrome）\n空っぽにすると名前を消すよ。次に同じアイコンが出たら自動で付くよ。', f.customName || '');
+        if (input === null) return;
+        const name = input.trim().slice(0, 24);
+        const names = loadJson('iconBattleNames', {});
+        if (name) names[f.signature] = name; else delete names[f.signature];
+        saveJson('iconBattleNames', names);
+        f.customName = name || null;
+        f.name = name || f.defaultName;
         renderBoxes(); renderRoster();
       });
       roster.appendChild(el);
@@ -1219,6 +1280,55 @@ if (typeof document !== 'undefined') {
     showChampion(fighters);
   }
 
+  function historyThumb(imgSrc) {
+    return new Promise(resolve => {
+      const img = new Image();
+      img.onload = () => {
+        try {
+          const c = document.createElement('canvas');
+          c.width = c.height = 96;
+          c.getContext('2d').drawImage(img, 0, 0, 96, 96);
+          resolve(c.toDataURL('image/jpeg', 0.82));
+        } catch (e) { resolve(''); }
+      };
+      img.onerror = () => resolve('');
+      img.src = imgSrc;
+    });
+  }
+  async function recordChampionHistory(f, total) {
+    const entry = {
+      date: dateStr, name: f.name, typeLabel: f.typeLabel, power: f.power,
+      skill: f.skill.name, total, demo: state.isDemo,
+      sig: hashString(f.signature).toString(36),
+      img: await historyThumb(f.img),
+    };
+    const merged = mergeHistoryEntry(loadJson('iconBattleHistory', []), entry);
+    saveJson('iconBattleHistory', merged);
+    renderHistory();
+    return merged.filter(e => e.sig === entry.sig).length;
+  }
+  function renderHistory() {
+    const list = loadJson('iconBattleHistory', []);
+    const box = $('historyList');
+    if (!list.length) {
+      box.innerHTML = '<p class="muted">まだ優勝者はいないよ。トーナメントを最後まで見ると、ここに日ごとの優勝アイコンが残るよ🏆</p>';
+      return;
+    }
+    const counts = {};
+    list.forEach(e => { counts[e.name] = (counts[e.name] || 0) + 1; });
+    const top = Object.keys(counts).sort((a, b) => counts[b] - counts[a])[0];
+    box.innerHTML =
+      (counts[top] >= 2 ? '<p class="muted">👑 最多優勝：<b style="color:var(--text)">' + esc(top) + '</b>（' + counts[top] + '回）</p>' : '') +
+      list.slice(0, 14).map(e =>
+        '<div class="histrow">' +
+        (e.img ? '<img src="' + e.img + '" alt="">' : '<span class="histnoimg">🏆</span>') +
+        '<div class="histmain"><b>' + esc(e.name) + '</b>' + (e.demo ? ' <span class="histdemo">サンプル</span>' : '') +
+        '<div class="muted" style="font-size:12.5px">' + esc(e.typeLabel) + '・総合力' + e.power +
+        '・技「' + esc(e.skill) + '」・' + e.total + '個の中で1位</div></div>' +
+        '<div class="histdate">' + esc(e.date.replace(/-/g, '/')) + '</div></div>').join('') +
+      (list.length > 14 ? '<p class="muted">ほか' + (list.length - 14) + '日分あるよ。</p>' : '');
+  }
+
   function showChampion(fighters) {
     const f = state.champion;
     const beaten = state.wins[f.id] || [];
@@ -1239,7 +1349,8 @@ if (typeof document !== 'undefined') {
       '<div class="skill">技：<b>' + esc(f.skill.name) + '</b><br>' + esc(f.skill.desc) + '</div></div>' +
       '<p class="path">' + predictResultHtml(f) +
       fighters.length + '個のアイコンの中で今日いちばん強かったのはこの子だよ🎉<br>' +
-      (beaten.length ? '倒した相手：' + beaten.map(x => esc(x.name)).join(' → ') : '') + '</p>' +
+      (beaten.length ? '倒した相手：' + beaten.map(x => esc(x.name)).join(' → ') : '') +
+      '<br><span id="champHistoryLine"></span></p>' +
       '<div class="btnrow" style="justify-content:center">' +
       '<button class="btn primary" id="againBtn" type="button">もう一度見る</button>' +
       '<button class="btn blue" id="cardBtn" type="button">優勝カードを保存</button>' +
@@ -1268,6 +1379,12 @@ if (typeof document !== 'undefined') {
       }
     });
     $('cardBtn').addEventListener('click', () => saveChampionCard(f, fighters.length));
+    recordChampionHistory(f, fighters.length).then(count => {
+      const line = $('champHistoryLine');
+      if (line) line.textContent = count >= 2
+        ? '👑 このアイコンは通算' + count + '回目の優勝だよ！'
+        : '📖 優勝履歴に記録したよ。下の「優勝履歴」で見返せるよ。';
+    });
   }
 
   function predictResultHtml(champion) {
@@ -1332,6 +1449,15 @@ if (typeof document !== 'undefined') {
     img.src = f.img;
   }
 
+  renderHistory();
+  $('clearDataBtn').addEventListener('click', () => {
+    if (!confirm('付けた名前・優勝履歴・優勝予想の記録を全部消すよ。いい？')) return;
+    ['iconBattleNames', 'iconBattleHistory', 'iconBattlePredict'].forEach(k => {
+      try { localStorage.removeItem(k); } catch (e) { /* 消せない環境ではそのまま */ }
+    });
+    renderHistory();
+    if (state.boxes.length) { rebuildFighters(); renderBoxes(); renderRoster(); }
+  });
   $('predictSelect').addEventListener('change', e => { state.predictId = e.target.value || null; });
   $('startBtn').addEventListener('click', runTournament);
   $('pauseBtn').addEventListener('click', () => {

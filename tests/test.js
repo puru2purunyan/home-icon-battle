@@ -115,5 +115,20 @@ const champ1b = runTournament(day1, '2027-01-02');
 check('同じ日は同じ優勝者', champ1 === champ1b, champ1.name);
 console.log('優勝:', champ1.name, champ1.typeLabel);
 
+/* 名前付けと優勝履歴 */
+const sigA = day1[0].signature;
+const names = {}; names[sigA] = 'カレンダー';
+check('付けた名前が同じアイコンに当たる', core.findCustomName(names, sigA) === 'カレンダー');
+const sigBadge = sigA.split(';').map((cell, i) => i < 2 ? '7,0,0' : cell).join(';');
+check('通知バッジ程度の違いでも名前が当たる', core.findCustomName(names, sigBadge) === 'カレンダー',
+  '距離' + core.signatureDistance(sigA, sigBadge).toFixed(3));
+check('違うアイコンには名前が当たらない', core.findCustomName(names, day1[3].signature) === null);
+let hist = core.mergeHistoryEntry([], { date: '2027-01-02', name: 'A', demo: false });
+hist = core.mergeHistoryEntry(hist, { date: '2027-01-02', name: 'サンプル優勝', demo: true });
+check('本物の記録をサンプルで上書きしない', hist.length === 1 && hist[0].name === 'A');
+hist = core.mergeHistoryEntry(hist, { date: '2027-01-03', name: 'B', demo: true });
+hist = core.mergeHistoryEntry(hist, { date: '2027-01-03', name: 'C', demo: false });
+check('同じ日は1件で新しい方が残る', hist.length === 2 && hist[0].date === '2027-01-03' && hist[0].name === 'C');
+
 console.log(failures ? `\n${failures}件 FAIL` : '\n全部 PASS');
 process.exit(failures ? 1 : 0);

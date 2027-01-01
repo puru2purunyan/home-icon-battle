@@ -77,7 +77,8 @@ h1{font-size:clamp(28px,7vw,46px);line-height:1.15;margin:8px 0 8px;text-shadow:
 .alert.error{background:rgba(255,107,129,.13);border:1px solid rgba(255,107,129,.55)}
 .alert.ok{background:rgba(105,240,174,.11);border:1px solid rgba(105,240,174,.45)}
 .roster{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:12px;margin-top:14px}
-.fightercard{background:rgba(0,0,0,.2);border:1px solid rgba(255,255,255,.1);border-radius:16px;padding:12px;text-align:left;color:var(--text);width:100%}
+.fightercard{background:rgba(0,0,0,.2);border:1px solid rgba(255,255,255,.1);border-radius:16px;padding:12px;text-align:left;color:var(--text);width:100%;cursor:pointer}
+.renamebtn{margin-top:10px;width:100%}
 .fightercard.off{opacity:.35;filter:grayscale(.8)}
 .fightercard .top{display:flex;gap:10px;align-items:center}
 .fightercard img.icon,.arena img.icon,.champ img.icon{border-radius:24%;box-shadow:0 8px 22px rgba(0,0,0,.45);object-fit:cover;background:#222}
@@ -147,6 +148,13 @@ h1{font-size:clamp(28px,7vw,46px);line-height:1.15;margin:8px 0 8px;text-shadow:
 @keyframes shake{20%{transform:translateX(-6px)}45%{transform:translateX(6px)}70%{transform:translateX(-3px)}}
 .confetti{position:absolute;top:-14px;width:9px;height:15px;border-radius:2px;animation:fall linear forwards;pointer-events:none}
 @keyframes fall{to{transform:translateY(560px) rotate(720deg);opacity:.15}}
+.histrow{display:flex;gap:12px;align-items:center;padding:10px 2px;border-bottom:1px solid rgba(255,255,255,.08)}
+.histrow:last-child{border-bottom:none}
+.histrow img{width:52px;height:52px;border-radius:24%;object-fit:cover;box-shadow:0 6px 16px rgba(0,0,0,.4);flex:0 0 auto}
+.histnoimg{width:52px;height:52px;display:flex;align-items:center;justify-content:center;font-size:28px;flex:0 0 auto}
+.histmain{flex:1;min-width:0;line-height:1.45}
+.histdate{color:var(--muted);font-size:12.5px;white-space:nowrap}
+.histdemo{background:rgba(110,231,255,.18);border:1px solid rgba(110,231,255,.45);color:var(--accent2);border-radius:999px;padding:1px 8px;font-size:11px;font-weight:800}
 footer{text-align:center;color:#7f88b5;font-size:12px;line-height:1.7;margin-top:24px}
 @media (max-width:520px){
   .card{padding:15px}
@@ -185,6 +193,15 @@ footer{text-align:center;color:#7f88b5;font-size:12px;line-height:1.7;margin-top
     <div id="uploadMsg"></div>
   </section>
 
+  <section class="card" id="historyCard">
+    <h2>🏆 優勝履歴</h2>
+    <div id="historyList"></div>
+    <div class="btnrow">
+      <button class="btn small" id="clearDataBtn" type="button">付けた名前と記録を全部消す</button>
+    </div>
+    <p class="muted" style="font-size:12.5px">名前も履歴もこの端末のブラウザの中だけに保存されるよ。ブラウザのデータを消すと一緒に消えるよ。</p>
+  </section>
+
   <section class="card hidden" id="confirmCard">
     <h2>2. 見つけたアイコンを確認</h2>
     <p class="muted" id="confirmText"></p>
@@ -192,7 +209,7 @@ footer{text-align:center;color:#7f88b5;font-size:12px;line-height:1.7;margin-top
       <img id="previewImg" alt="選んだホーム画面スクショ">
       <div id="boxLayer"></div>
     </div>
-    <p class="muted" style="text-align:center">枠をタップすると参加／除外を切り替えられるよ。黄色い枠は自信が低めの候補だよ。</p>
+    <p class="muted" style="text-align:center">枠をタップすると参加／除外を切り替えられるよ。黄色い枠は自信が低めの候補だよ。<br>カードの「✏️ 名前を付ける」で「カレンダー」みたいに名前を付けると、次に同じアイコンが出たときも自動で付くよ。</p>
     <div id="confirmMsg"></div>
     <div class="btnrow" style="justify-content:center;align-items:center">
       <label style="font-weight:800">🔮 優勝予想
@@ -240,6 +257,6 @@ footer{text-align:center;color:#7f88b5;font-size:12px;line-height:1.7;margin-top
     ウィジェットや写真の壁紙が多い画面では、枠の確認で除外・追加して調整してね。
   </footer>
 </div>
-<script src="app.js?v=2"></script>
+<script src="app.js?v=3"></script>
 </body>
 </html>
