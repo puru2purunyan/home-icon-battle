@@ -1054,10 +1054,11 @@ if (typeof document !== 'undefined') {
     const grad = x.createLinearGradient(0, 0, 0, H);
     grad.addColorStop(0, '#1b2456'); grad.addColorStop(1, '#4a1e63');
     x.fillStyle = grad; x.fillRect(0, 0, W, H);
+    const bubbleRng = rngFromSeed('demo-wallpaper');
     for (let i = 0; i < 40; i++) {
-      x.fillStyle = 'rgba(140,180,255,0.10)';
+      x.fillStyle = 'rgba(140,180,255,0.07)';
       x.beginPath();
-      x.arc(Math.random() * W, Math.random() * H, 40 + Math.random() * 160, 0, 7);
+      x.arc(bubbleRng() * W, bubbleRng() * H, 40 + bubbleRng() * 160, 0, 7);
       x.fill();
     }
     x.fillStyle = '#fff'; x.font = 'bold 46px sans-serif';
